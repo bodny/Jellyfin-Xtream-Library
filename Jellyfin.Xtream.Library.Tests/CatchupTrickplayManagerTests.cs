@@ -105,7 +105,7 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         var encoder = new Mock<IMediaEncoder>();
         var epgCache = new CatchupEpgCache(new Mock<IXtreamClient>().Object, NullLogger<CatchupEpgCache>.Instance);
         var itemId = Guid.NewGuid();
-        var video = CreateCatchupVideo(itemId);
+        var video = CreateCatchupVideo(itemId, 1795000000, 1795000100);
 
         var cachedPath = Path.Combine(_tempDir, itemId.ToString("N", CultureInfo.InvariantCulture), "320", "0.jpg");
         Directory.CreateDirectory(Path.GetDirectoryName(cachedPath)!);
@@ -156,5 +156,60 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         Assert.Contains("0.jpg?api_key=tok123", m3u8, StringComparison.Ordinal);
         Assert.Contains("2.jpg?api_key=tok123", m3u8, StringComparison.Ordinal);
         Assert.DoesNotContain("3.jpg", m3u8, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PruneExpiredCache_RemovesOldTilesAndKeepsRecentTiles()
+    {
+        var oldFile = Path.Combine(_tempDir, "olditem", "320", "0.jpg");
+        var freshFile = Path.Combine(_tempDir, "newitem", "320", "0.jpg");
+        Directory.CreateDirectory(Path.GetDirectoryName(oldFile)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(freshFile)!);
+        await File.WriteAllBytesAsync(oldFile, new byte[] { 1, 2, 3 });
+        await File.WriteAllBytesAsync(freshFile, new byte[] { 4, 5, 6 });
+
+        var now = DateTime.UtcNow;
+        File.SetLastWriteTimeUtc(oldFile, now.AddDays(-10));
+        File.SetLastWriteTimeUtc(freshFile, now.AddDays(-2));
+
+        var deleted = CatchupTrickplayManager.PruneExpiredCache(_tempDir, now, retentionDays: 8);
+
+        Assert.Equal(1, deleted);
+        Assert.False(File.Exists(oldFile));
+        Assert.False(Directory.Exists(Path.Combine(_tempDir, "olditem")));
+        Assert.True(File.Exists(freshFile));
+    }
+
+    [Fact]
+    public async Task GetTrickplayTilePathAsync_PrefetchesNextTileInBackground()
+    {
+        var inner = new Mock<ITrickplayManager>(MockBehavior.Strict);
+        var lib = new Mock<ILibraryManager>();
+        var encoder = new Mock<IMediaEncoder>();
+        var xtream = new Mock<IXtreamClient>();
+        var epgCache = new CatchupEpgCache(xtream.Object, NullLogger<CatchupEpgCache>.Instance);
+        var itemId = Guid.NewGuid();
+        var video = CreateCatchupVideo(itemId, 1795000000, 1795000300); // 300s = 3 tiles (0..2)
+
+        var cached0 = Path.Combine(_tempDir, itemId.ToString("N", CultureInfo.InvariantCulture), "320", "0.jpg");
+        Directory.CreateDirectory(Path.GetDirectoryName(cached0)!);
+        await File.WriteAllBytesAsync(cached0, new byte[] { 0xFF, 0xD8, 0xFF });
+
+        var prefetched = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sut = new CatchupTrickplayManager(
+            inner.Object, lib.Object, encoder.Object, _tempDir, epgCache,
+            NullLogger<CatchupTrickplayManager>.Instance, CreateEnabledConfig,
+            async (_, _, startOffset, _, outPath, _) =>
+            {
+                await File.WriteAllBytesAsync(outPath, new byte[] { 0xFF, 0xD8, 0xFF });
+                prefetched.TrySetResult(startOffset);
+                return true;
+            });
+
+        var result = await sut.GetTrickplayTilePathAsync(video, 320, 0, false);
+
+        Assert.Equal(cached0, result);
+        var offset = await prefetched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(100, offset);
     }
 }

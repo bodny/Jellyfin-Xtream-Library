@@ -47,6 +47,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private const int DefaultBandwidth = 80000;
     private const int MaxConcurrentExtractions = 2;
     private const int ExtractionTimeoutMs = 25000;
+    private static readonly long CleanupIntervalTicks = TimeSpan.FromHours(6).Ticks;
 
     private readonly ITrickplayManager _inner;
     private readonly ILibraryManager _libraryManager;
@@ -58,6 +59,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private readonly Func<string, string, int, int, string, CancellationToken, Task<bool>> _tileGenerator;
     private readonly SemaphoreSlim _ffmpegGate = new(MaxConcurrentExtractions, MaxConcurrentExtractions);
     private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _inFlight = new(StringComparer.Ordinal);
+    private long _lastCleanupUtcTicks;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatchupTrickplayManager"/> class.
@@ -176,25 +178,24 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return string.Empty;
         }
 
+        MaybeScheduleCacheCleanup();
+
         var itemDir = Path.Combine(_cacheRoot, item.Id.ToString("N", CultureInfo.InvariantCulture), width.ToString(CultureInfo.InvariantCulture));
         var tilePath = Path.Combine(itemDir, $"{index.ToString(CultureInfo.InvariantCulture)}.jpg");
-        if (File.Exists(tilePath))
+        var result = File.Exists(tilePath)
+            ? tilePath
+            : await GetOrGenerateTileAsync(reference, index, tilePath).ConfigureAwait(false);
+
+        if (!string.IsNullOrEmpty(result) && index + 1 < tileCount)
         {
-            return tilePath;
+            var nextPath = Path.Combine(itemDir, $"{(index + 1).ToString(CultureInfo.InvariantCulture)}.jpg");
+            if (!File.Exists(nextPath) && _ffmpegGate.CurrentCount > 0)
+            {
+                SchedulePrefetch(reference, index + 1, nextPath);
+            }
         }
 
-        var lazy = _inFlight.GetOrAdd(
-            tilePath,
-            _ => new Lazy<Task<string>>(() => GenerateTileCachedAsync(reference, index, tilePath)));
-
-        try
-        {
-            return await lazy.Value.ConfigureAwait(false);
-        }
-        finally
-        {
-            _inFlight.TryRemove(new KeyValuePair<string, Lazy<Task<string>>>(tilePath, lazy));
-        }
+        return result;
     }
 
     /// <inheritdoc />
@@ -270,6 +271,126 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
         sb.AppendLine("#EXT-X-ENDLIST");
         return sb.ToString();
+    }
+
+    internal static int PruneExpiredCache(string cacheRoot, DateTime utcNow, int retentionDays)
+    {
+        if (!Directory.Exists(cacheRoot))
+        {
+            return 0;
+        }
+
+        var cutoff = utcNow.AddDays(-Math.Max(1, retentionDays));
+        var deleted = 0;
+
+        foreach (var file in Directory.EnumerateFiles(cacheRoot, "*.jpg", SearchOption.AllDirectories))
+        {
+            try
+            {
+                if (File.GetLastWriteTimeUtc(file) < cutoff)
+                {
+                    File.Delete(file);
+                    deleted++;
+                }
+            }
+            catch (IOException)
+            {
+                // Ignore files in use or already deleted.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Ignore permission errors during best-effort cleanup.
+            }
+        }
+
+        PruneEmptyDirectories(cacheRoot);
+        return deleted;
+    }
+
+    private static void PruneEmptyDirectories(string root)
+    {
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                PruneEmptyDirectories(dir);
+                if (!Directory.EnumerateFileSystemEntries(dir).GetEnumerator().MoveNext())
+                {
+                    Directory.Delete(dir, recursive: false);
+                }
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    private void MaybeScheduleCacheCleanup()
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        var lastTicks = Interlocked.Read(ref _lastCleanupUtcTicks);
+        if (nowTicks - lastTicks < CleanupIntervalTicks)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastCleanupUtcTicks, nowTicks, lastTicks) != lastTicks)
+        {
+            return;
+        }
+
+        var retentionDays = Math.Max(1, _getConfig().CatchupDays) + 1;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var deleted = PruneExpiredCache(_cacheRoot, DateTime.UtcNow, retentionDays);
+                if (deleted > 0)
+                {
+                    _logger.LogInformation("Pruned {Count} expired catch-up trickplay tiles from cache", deleted);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Best-effort catch-up trickplay cache cleanup failed");
+            }
+        });
+    }
+
+    private void SchedulePrefetch(CatchupItemRef reference, int index, string tilePath)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await GetOrGenerateTileAsync(reference, index, tilePath).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Background prefetch of catch-up trickplay tile {Index} failed", index);
+            }
+        });
+    }
+
+    private async Task<string> GetOrGenerateTileAsync(CatchupItemRef reference, int index, string tilePath)
+    {
+        var lazy = _inFlight.GetOrAdd(
+            tilePath,
+            _ => new Lazy<Task<string>>(() => GenerateTileCachedAsync(reference, index, tilePath)));
+
+        try
+        {
+            return await lazy.Value.ConfigureAwait(false);
+        }
+        finally
+        {
+            _inFlight.TryRemove(new KeyValuePair<string, Lazy<Task<string>>>(tilePath, lazy));
+        }
     }
 
     private bool TryGetCatchupProgramme(BaseItem item, out CatchupItemRef reference, out int durationSeconds)
