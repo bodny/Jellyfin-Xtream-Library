@@ -1737,7 +1737,7 @@ public class LiveTvService : IDisposable
         }
 
         var formats = new[] { "yyyyMMddHHmmss zzz", "yyyyMMddHHmmss zz", "yyyyMMddHHmmss", "yyyyMMddHHmm zzz", "yyyyMMddHHmm" };
-        return DateTimeOffset.TryParseExact(value.Trim(), formats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out result);
+        return DateTimeOffset.TryParseExact(value.Trim(), formats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out result);
     }
 
     /// <summary>
