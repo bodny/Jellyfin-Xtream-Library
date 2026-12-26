@@ -57,6 +57,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // the next scan, taking watched state with it (GitHub #108).
         serviceCollection.AddSingleton<IChannel, XtreamCatchupChannel>();
         serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<ChasePlayPlaybackInfoFilter>());
+        serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<ChasePlayChapterFilter>());
         serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<CatchupDayImageFilter>());
         serviceCollection.AddTransient<IStartupFilter, ChasePlayWebInjectionStartupFilter>();
         serviceCollection.AddSingleton<IScheduledTask, SyncLibraryTask>();
