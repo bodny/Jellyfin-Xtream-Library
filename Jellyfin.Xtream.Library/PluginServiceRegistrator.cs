@@ -26,6 +26,7 @@ using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Plugins;
 using MediaBrowser.Controller.Trickplay;
 using MediaBrowser.Model.Tasks;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -57,6 +58,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IChannel, XtreamCatchupChannel>();
         serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<ChasePlayPlaybackInfoFilter>());
         serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<CatchupDayImageFilter>());
+        serviceCollection.AddTransient<IStartupFilter, ChasePlayWebInjectionStartupFilter>();
         serviceCollection.AddSingleton<IScheduledTask, SyncLibraryTask>();
         serviceCollection.AddHostedService<Service.BetaChannelManager>();
         serviceCollection.AddHostedService<Service.NativeTunerRegistration>();
