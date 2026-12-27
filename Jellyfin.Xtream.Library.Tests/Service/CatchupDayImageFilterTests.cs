@@ -55,4 +55,34 @@ public class CatchupDayImageFilterTests
         Assert.True(channelFolder.ImageTags.ContainsKey(ImageType.Primary));
         Assert.True(programme.ImageTags.ContainsKey(ImageType.Primary));
     }
+
+    [Fact]
+    public void StripDayFolderPrimaryImages_SortsAllDayFoldersNewestFirst()
+    {
+        var day1 = new BaseItemDto { Name = "2026-12-21 (po)", IsFolder = true };
+        var day2 = new BaseItemDto { Name = "2026-12-25 (pi)", IsFolder = true };
+        var today = new BaseItemDto { Name = "2026-12-27 (Today, ne)", IsFolder = true };
+
+        var result = new QueryResult<BaseItemDto>(new[] { day1, day2, today });
+        CatchupDayImageFilter.StripDayFolderPrimaryImages(result);
+
+        Assert.Equal(
+            new[] { "2026-12-27 (Today, ne)", "2026-12-25 (pi)", "2026-12-21 (po)" },
+            new[] { result.Items[0].Name, result.Items[1].Name, result.Items[2].Name });
+    }
+
+    [Fact]
+    public void StripDayFolderPrimaryImages_PreservesOrderForMixedItems()
+    {
+        var day = new BaseItemDto { Name = "2026-12-27 (Today, ne)", IsFolder = true };
+        var ch = new BaseItemDto { Name = "Markíza HD", IsFolder = true };
+        var prog = new BaseItemDto { Name = "27.12. 18:00 Správy", IsFolder = false };
+
+        var result = new QueryResult<BaseItemDto>(new[] { ch, day, prog });
+        CatchupDayImageFilter.StripDayFolderPrimaryImages(result);
+
+        Assert.Equal(
+            new[] { "Markíza HD", "2026-12-27 (Today, ne)", "27.12. 18:00 Správy" },
+            new[] { result.Items[0].Name, result.Items[1].Name, result.Items[2].Name });
+    }
 }
