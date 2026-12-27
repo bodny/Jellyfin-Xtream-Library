@@ -23,6 +23,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Xtream.Library.Api;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -35,7 +36,8 @@ namespace Jellyfin.Xtream.Library.Service;
 
 /// <summary>
 /// Decorates Jellyfin's <see cref="ITrickplayManager"/> to serve on-demand scrubbing preview tiles
-/// for Xtream catch-up programmes while delegating all other items to the built-in manager.
+/// for Xtream catch-up programmes and Xtream VOD HLS (<c>/movie/...m3u8</c>) movies while
+/// delegating all other items to the built-in manager.
 /// </summary>
 public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 {
@@ -44,6 +46,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     internal const int DefaultTileWidth = 5;
     internal const int DefaultTileHeight = 2;
     internal const int DefaultIntervalMs = 10000;
+    private const int DefaultVodDurationSeconds = 10800;
     private const int DefaultBandwidth = 80000;
     private const int MaxConcurrentExtractions = 2;
     private const int ExtractionTimeoutMs = 25000;
@@ -59,6 +62,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private readonly Func<string, string, int, int, string, CancellationToken, Task<bool>> _tileGenerator;
     private readonly SemaphoreSlim _ffmpegGate = new(MaxConcurrentExtractions, MaxConcurrentExtractions);
     private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _inFlight = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long MtimeTicks, string? Url)> _strmUrlCache = new(StringComparer.Ordinal);
     private long _lastCleanupUtcTicks;
 
     /// <summary>
@@ -121,11 +125,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     public Task<Dictionary<int, TrickplayInfo>> GetTrickplayResolutions(Guid itemId)
     {
         var item = _libraryManager.GetItemById(itemId);
-        if (item is not null && TryGetCatchupProgramme(item, out _, out var durationSeconds))
+        if (item is not null && TryGetTrickplayTarget(item, out var target))
         {
             return Task.FromResult(new Dictionary<int, TrickplayInfo>
             {
-                [DefaultWidth] = BuildTrickplayInfo(item.Id, durationSeconds),
+                [DefaultWidth] = BuildTrickplayInfo(item.Id, target.DurationSeconds),
             });
         }
 
@@ -147,14 +151,14 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     /// <inheritdoc />
     public Task<Dictionary<string, Dictionary<int, TrickplayInfo>>> GetTrickplayManifest(BaseItem item)
     {
-        if (TryGetCatchupProgramme(item, out _, out var durationSeconds))
+        if (TryGetTrickplayTarget(item, out var target))
         {
             var mediaSourceId = item.Id.ToString("N", CultureInfo.InvariantCulture);
             return Task.FromResult(new Dictionary<string, Dictionary<int, TrickplayInfo>>(StringComparer.Ordinal)
             {
                 [mediaSourceId] = new Dictionary<int, TrickplayInfo>
                 {
-                    [DefaultWidth] = BuildTrickplayInfo(item.Id, durationSeconds),
+                    [DefaultWidth] = BuildTrickplayInfo(item.Id, target.DurationSeconds),
                 },
             });
         }
@@ -165,12 +169,12 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     /// <inheritdoc />
     public async Task<string> GetTrickplayTilePathAsync(BaseItem item, int width, int index, bool saveWithMedia)
     {
-        if (width != DefaultWidth || index < 0 || !TryGetCatchupProgramme(item, out var reference, out var durationSeconds))
+        if (width != DefaultWidth || index < 0 || !TryGetTrickplayTarget(item, out var target))
         {
             return await _inner.GetTrickplayTilePathAsync(item, width, index, saveWithMedia).ConfigureAwait(false);
         }
 
-        var info = BuildTrickplayInfo(item.Id, durationSeconds);
+        var info = BuildTrickplayInfo(item.Id, target.DurationSeconds);
         var thumbsPerTile = DefaultTileWidth * DefaultTileHeight;
         var tileCount = (int)Math.Ceiling((double)info.ThumbnailCount / thumbsPerTile);
         if (index >= tileCount)
@@ -184,14 +188,14 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         var tilePath = Path.Combine(itemDir, $"{index.ToString(CultureInfo.InvariantCulture)}.jpg");
         var result = File.Exists(tilePath)
             ? tilePath
-            : await GetOrGenerateTileAsync(reference, index, tilePath).ConfigureAwait(false);
+            : await GetOrGenerateTileAsync(target, index, tilePath).ConfigureAwait(false);
 
         if (!string.IsNullOrEmpty(result) && index + 1 < tileCount)
         {
             var nextPath = Path.Combine(itemDir, $"{(index + 1).ToString(CultureInfo.InvariantCulture)}.jpg");
             if (!File.Exists(nextPath) && _ffmpegGate.CurrentCount > 0)
             {
-                SchedulePrefetch(reference, index + 1, nextPath);
+                SchedulePrefetch(target, index + 1, nextPath);
             }
         }
 
@@ -212,9 +216,9 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         if (width == DefaultWidth)
         {
             var item = _libraryManager.GetItemById(itemId);
-            if (item is not null && TryGetCatchupProgramme(item, out _, out var durationSeconds))
+            if (item is not null && TryGetTrickplayTarget(item, out var target))
             {
-                return Task.FromResult<string?>(BuildHlsPlaylist(durationSeconds, apiKey));
+                return Task.FromResult<string?>(BuildHlsPlaylist(target.DurationSeconds, apiKey));
             }
         }
 
@@ -362,13 +366,13 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         });
     }
 
-    private void SchedulePrefetch(CatchupItemRef reference, int index, string tilePath)
+    private void SchedulePrefetch(TrickplayTarget target, int index, string tilePath)
     {
         _ = Task.Run(async () =>
         {
             try
             {
-                await GetOrGenerateTileAsync(reference, index, tilePath).ConfigureAwait(false);
+                await GetOrGenerateTileAsync(target, index, tilePath).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -377,11 +381,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         });
     }
 
-    private async Task<string> GetOrGenerateTileAsync(CatchupItemRef reference, int index, string tilePath)
+    private async Task<string> GetOrGenerateTileAsync(TrickplayTarget target, int index, string tilePath)
     {
         var lazy = _inFlight.GetOrAdd(
             tilePath,
-            _ => new Lazy<Task<string>>(() => GenerateTileCachedAsync(reference, index, tilePath)));
+            _ => new Lazy<Task<string>>(() => GenerateTileCachedAsync(target, index, tilePath)));
 
         try
         {
@@ -391,6 +395,104 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         {
             _inFlight.TryRemove(new KeyValuePair<string, Lazy<Task<string>>>(tilePath, lazy));
         }
+    }
+
+    private bool TryGetTrickplayTarget(BaseItem item, out TrickplayTarget target)
+    {
+        target = default;
+        if (TryGetCatchupProgramme(item, out var catchupRef, out var catchupDuration))
+        {
+            target = new TrickplayTarget(catchupRef, null, catchupDuration);
+            return true;
+        }
+
+        if (_getConfig().EnableCatchupTrickplay && TryGetVodMovieStreamUrl(item, out var vodUrl))
+        {
+            int durationSeconds;
+            if (item.RunTimeTicks is > 0)
+            {
+                durationSeconds = Math.Clamp((int)(item.RunTimeTicks.Value / TimeSpan.TicksPerSecond), 60, 24 * 3600);
+            }
+            else if (ChasePlayController.TryGetRuntimeSeconds(item.Id.ToString("N", CultureInfo.InvariantCulture), out var rt))
+            {
+                durationSeconds = Math.Clamp((int)Math.Ceiling(rt), 60, 24 * 3600);
+            }
+            else
+            {
+                durationSeconds = DefaultVodDurationSeconds;
+            }
+
+            target = new TrickplayTarget(null, vodUrl, durationSeconds);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryGetVodMovieStreamUrl(BaseItem item, out string url)
+    {
+        url = string.Empty;
+        if (item is not Video || string.IsNullOrEmpty(item.Path) || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            var mtimeTicks = File.GetLastWriteTimeUtc(item.Path).Ticks;
+            if (mtimeTicks <= 0)
+            {
+                return false;
+            }
+
+            if (_strmUrlCache.TryGetValue(item.Path, out var cached) && cached.MtimeTicks == mtimeTicks)
+            {
+                if (!string.IsNullOrEmpty(cached.Url))
+                {
+                    url = cached.Url;
+                    return true;
+                }
+
+                return false;
+            }
+
+            string? foundUrl = null;
+            foreach (var rawLine in File.ReadLines(item.Path))
+            {
+                var line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line))
+                {
+                    continue;
+                }
+
+                if ((line.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                        || line.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    && line.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
+                    && line.Contains("/movie/", StringComparison.OrdinalIgnoreCase))
+                {
+                    foundUrl = line;
+                }
+
+                break;
+            }
+
+            _strmUrlCache[item.Path] = (mtimeTicks, foundUrl);
+            if (!string.IsNullOrEmpty(foundUrl))
+            {
+                url = foundUrl;
+                return true;
+            }
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        return false;
     }
 
     private bool TryGetCatchupProgramme(BaseItem item, out CatchupItemRef reference, out int durationSeconds)
@@ -424,7 +526,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         return true;
     }
 
-    private async Task<string> GenerateTileCachedAsync(CatchupItemRef reference, int index, string tilePath)
+    private async Task<string> GenerateTileCachedAsync(TrickplayTarget target, int index, string tilePath)
     {
         if (File.Exists(tilePath))
         {
@@ -439,21 +541,33 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
                 return tilePath;
             }
 
-            var config = _getConfig();
-            var startUtc = DateTimeOffset.FromUnixTimeSeconds(reference.StartUnix);
             using var cts = new CancellationTokenSource(ExtractionTimeoutMs);
-            var clock = await _epgCache.GetClockAsync(
-                reference.ProviderIndex,
-                startUtc,
-                config.CatchupTimeShiftMinutes,
-                cts.Token).ConfigureAwait(false);
+            string url;
+            string inputFormat;
+            if (target.DirectUrl is not null)
+            {
+                url = target.DirectUrl;
+                inputFormat = string.Empty;
+            }
+            else
+            {
+                var config = _getConfig();
+                var reference = target.CatchupRef!.Value;
+                var startUtc = DateTimeOffset.FromUnixTimeSeconds(reference.StartUnix);
+                var clock = await _epgCache.GetClockAsync(
+                    reference.ProviderIndex,
+                    startUtc,
+                    config.CatchupTimeShiftMinutes,
+                    cts.Token).ConfigureAwait(false);
 
-            var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
-            var minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
-            var isDash = string.Equals(config.LiveTvOutputFormat, "mpd", StringComparison.OrdinalIgnoreCase);
-            var extension = isDash ? "mpd" : "ts";
-            var url = CatchupUrlBuilder.BuildPlaybackUrl(
-                baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, extension);
+                var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
+                var minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
+                var isDash = string.Equals(config.LiveTvOutputFormat, "mpd", StringComparison.OrdinalIgnoreCase);
+                var extension = isDash ? "mpd" : "ts";
+                url = CatchupUrlBuilder.BuildPlaybackUrl(
+                    baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, extension);
+                inputFormat = isDash ? "dash" : string.Empty;
+            }
 
             var intervalSec = DefaultIntervalMs / 1000;
             var tileDurationSec = DefaultTileWidth * DefaultTileHeight * intervalSec;
@@ -468,7 +582,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             var tmpPath = $"{tilePath}.{Guid.NewGuid():N}.tmp.jpg";
             try
             {
-                var ok = await _tileGenerator(url, isDash ? "dash" : string.Empty, startOffsetSec, tileDurationSec, tmpPath, cts.Token).ConfigureAwait(false);
+                var ok = await _tileGenerator(url, inputFormat, startOffsetSec, tileDurationSec, tmpPath, cts.Token).ConfigureAwait(false);
                 if (ok && File.Exists(tmpPath) && new FileInfo(tmpPath).Length > 0)
                 {
                     File.Move(tmpPath, tilePath, overwrite: true);
@@ -601,4 +715,6 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             throw;
         }
     }
+
+    private readonly record struct TrickplayTarget(CatchupItemRef? CatchupRef, string? DirectUrl, int DurationSeconds);
 }

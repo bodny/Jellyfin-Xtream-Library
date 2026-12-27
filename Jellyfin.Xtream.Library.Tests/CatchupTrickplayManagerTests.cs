@@ -212,4 +212,89 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         var offset = await prefetched.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(100, offset);
     }
+
+    [Fact]
+    public async Task VodMovieStrm_ProvidesTrickplayManifestPlaylistAndTileGeneration()
+    {
+        Directory.CreateDirectory(_tempDir);
+        var strmUrl = "http://127.0.0.1:5050/movie/magio/pass/12345.m3u8";
+        var unprobedPath = Path.Combine(_tempDir, "unprobed.strm");
+        var probedPath = Path.Combine(_tempDir, "probed.strm");
+        var mp4Path = Path.Combine(_tempDir, "movie.mp4.strm");
+        var otherPath = Path.Combine(_tempDir, "other.strm");
+        await File.WriteAllTextAsync(unprobedPath, strmUrl + "\n");
+        await File.WriteAllTextAsync(probedPath, strmUrl + "\n");
+        await File.WriteAllTextAsync(mp4Path, "http://127.0.0.1:5050/movie/magio/pass/12345.mp4\n");
+        await File.WriteAllTextAsync(otherPath, "http://127.0.0.1:5050/vod/other.m3u8\n");
+
+        var unprobedId = Guid.NewGuid();
+        var probedId = Guid.NewGuid();
+        var unprobed = new Video { Id = unprobedId, Path = unprobedPath, RunTimeTicks = null };
+        var probed = new Video { Id = probedId, Path = probedPath, RunTimeTicks = 5400 * TimeSpan.TicksPerSecond };
+        var mp4Video = new Video { Id = Guid.NewGuid(), Path = mp4Path };
+        var otherVideo = new Video { Id = Guid.NewGuid(), Path = otherPath };
+
+        var innerManifest = new Dictionary<string, Dictionary<int, TrickplayInfo>>();
+        var inner = new Mock<ITrickplayManager>();
+        inner.Setup(m => m.GetTrickplayManifest(It.IsAny<BaseItem>())).ReturnsAsync(innerManifest);
+
+        var lib = new Mock<ILibraryManager>();
+        lib.Setup(m => m.GetItemById(unprobedId)).Returns(unprobed);
+        lib.Setup(m => m.GetItemById(probedId)).Returns(probed);
+
+        var encoder = new Mock<IMediaEncoder>();
+        var epgCache = new CatchupEpgCache(new Mock<IXtreamClient>().Object, NullLogger<CatchupEpgCache>.Instance);
+
+        string? seenUrl = null;
+        string? seenFormat = null;
+        int seenOffset = -1;
+        int seenDuration = -1;
+        using var sut = new CatchupTrickplayManager(
+            inner.Object,
+            lib.Object,
+            encoder.Object,
+            Path.Combine(_tempDir, "cache"),
+            epgCache,
+            NullLogger<CatchupTrickplayManager>.Instance,
+            CreateEnabledConfig,
+            async (url, fmt, startOffset, tileDur, outPath, _) =>
+            {
+                if (startOffset == 0)
+                {
+                    seenUrl = url;
+                    seenFormat = fmt;
+                    seenOffset = startOffset;
+                    seenDuration = tileDur;
+                }
+
+                await File.WriteAllBytesAsync(outPath, new byte[] { 0xFF, 0xD8, 0xFF });
+                return true;
+            });
+
+        // Unprobed .strm defaults to 3h (10800s -> 1080 thumbs)
+        var unprobedRes = await sut.GetTrickplayResolutions(unprobedId);
+        Assert.Equal(1080, unprobedRes[320].ThumbnailCount);
+
+        // Probed .strm uses exact RunTimeTicks (5400s -> 540 thumbs)
+        var probedManifest = await sut.GetTrickplayManifest(probed);
+        var probedMsId = probedId.ToString("N", CultureInfo.InvariantCulture);
+        Assert.Equal(540, probedManifest[probedMsId][320].ThumbnailCount);
+
+        var playlist = await sut.GetHlsPlaylist(probedId, 320, "tok");
+        Assert.NotNull(playlist);
+        Assert.Contains("#EXTM3U", playlist, StringComparison.Ordinal);
+        Assert.Contains("0.jpg?api_key=tok", playlist, StringComparison.Ordinal);
+
+        var tilePath = await sut.GetTrickplayTilePathAsync(probed, 320, 0, false);
+        Assert.True(File.Exists(tilePath));
+        Assert.Equal(strmUrl, seenUrl);
+        Assert.Equal(string.Empty, seenFormat);
+        Assert.Equal(0, seenOffset);
+        Assert.Equal(100, seenDuration);
+
+        // Non-HLS or non-/movie/ .strm delegates to inner manager
+        Assert.Same(innerManifest, await sut.GetTrickplayManifest(mp4Video));
+        Assert.Same(innerManifest, await sut.GetTrickplayManifest(otherVideo));
+        inner.Verify(m => m.GetTrickplayManifest(It.IsAny<BaseItem>()), Times.Exactly(2));
+    }
 }

@@ -116,6 +116,20 @@ public class ChasePlayController : ControllerBase
         }
     }
 
+    internal static bool TryGetRuntimeSeconds(string mediaSourceId, out double runtimeSeconds)
+    {
+        if (!string.IsNullOrWhiteSpace(mediaSourceId)
+            && _routes.TryGetValue(mediaSourceId, out var entry)
+            && entry.RuntimeSeconds is > 0)
+        {
+            runtimeSeconds = entry.RuntimeSeconds.Value;
+            return true;
+        }
+
+        runtimeSeconds = 0;
+        return false;
+    }
+
     /// <summary>
     /// Proxies the registered HLS EVENT master playlist for an in-progress catch-up programme.
     /// </summary>
