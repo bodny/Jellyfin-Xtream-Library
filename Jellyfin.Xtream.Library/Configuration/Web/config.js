@@ -82,6 +82,9 @@ var XtreamLibraryConfig = (function () {
             TvdbFolderIdOverrides: '',
             CustomTitleRemoveTerms: '',
             RegexRemovalPatterns: '',
+            VersionLanguageRules: '',
+            VersionLanguageDefault: '',
+            OneStreamPerVersionLabel: false,
             DownloadArtworkForUnmatched: true,
             FallbackToYearlessLookup: false,
             EnableProactiveMediaInfo: false,
@@ -119,6 +122,41 @@ var XtreamLibraryConfig = (function () {
     },
 
     // Populates all per-provider UI fields from providers[index]
+    /** The question asked before the active provider is removed. */
+    removeProviderPrompt: function () {
+        var idx = this.activeProviderIndex;
+        var name = this.providers[idx].Name || ('Provider ' + (idx + 1));
+        var text = 'Remove "' + name + '"? This cannot be undone.';
+        if (this.providers.length <= 1) {
+            // GitHub #184: the only provider can be removed too, to start over with another one.
+            text += '\n\nIt is replaced by an empty provider using the same library path. Fill in the new provider and click Save to keep the change. '
+                + 'The movie and series files already there are not removed now. Use Delete Movies/Series Library for a clean start: the next sync only removes old files as orphans while they stay under the Orphan Safety Threshold, and a library of ten files or fewer has no such limit. '
+                + 'Live TV channel selection and Channel Overrides are kept; they refer to channel ids, so with another provider they usually need to be set again.';
+        }
+
+        return text;
+    },
+
+    /**
+     * Removes the active provider. The last one is replaced by an empty provider, since the page
+     * needs one to show, and it keeps the library path the Jellyfin libraries already point at.
+     */
+    removeActiveProvider: function () {
+        var idx = this.activeProviderIndex;
+        var removed = this.providers.splice(idx, 1)[0];
+        if (this.providers.length === 0) {
+            var fresh = this.makeDefaultProvider(0);
+            if (removed && removed.LibraryPath) {
+                fresh.LibraryPath = removed.LibraryPath;
+            }
+
+            this.providers.push(fresh);
+        }
+
+        this.renderProviderSelector();
+        this.loadProviderIntoUI(0);
+    },
+
     loadProviderIntoUI: function (index) {
         var self = this;
         var p = this.providers[index];
@@ -143,6 +181,12 @@ var XtreamLibraryConfig = (function () {
         self.excludedSeriesIds = p.ExcludedSeriesIds || [];
         self.contentItemsByCategory = { vod: {}, series: {} };
         self.expandedContentCategories = { vod: {}, series: {} };
+        // The category lists belong to the provider that was shown. Drop them, and make a request
+        // still running for that provider land nowhere, so its categories cannot end up in this
+        // provider's selection (CodeRabbit on #189).
+        self.vodCategories = [];
+        self.seriesCategories = [];
+        self.categoryLoadGeneration = (self.categoryLoadGeneration || 0) + 1;
 
         document.getElementById('txtTmdbFolderIdOverrides').value = p.TmdbFolderIdOverrides || '';
         document.getElementById('txtTvdbFolderIdOverrides').value = p.TvdbFolderIdOverrides || '';
@@ -179,6 +223,10 @@ var XtreamLibraryConfig = (function () {
         document.getElementById('chkEnableDispatcharrMode').checked = p.EnableDispatcharrMode || false;
         document.getElementById('txtDispatcharrBaseUrl').value = p.DispatcharrBaseUrl || '';
         document.getElementById('chkGroupMoviesByTmdbId').checked = p.GroupMoviesByTmdbId === true;
+        document.getElementById('txtVersionLanguageRules').value = p.VersionLanguageRules || '';
+        document.getElementById('txtVersionLanguageDefault').value = p.VersionLanguageDefault || '';
+        document.getElementById('chkOneStreamPerVersionLabel').checked = p.OneStreamPerVersionLabel === true;
+        self.updateVersionLanguageVisibility();
         document.getElementById('txtDispatcharrApiUser').value = p.DispatcharrApiUser || '';
         document.getElementById('txtDispatcharrApiPass').value = p.DispatcharrApiPass || '';
         self.updateDispatcharrVisibility();
@@ -284,6 +332,9 @@ var XtreamLibraryConfig = (function () {
         p.EnableDispatcharrMode = document.getElementById('chkEnableDispatcharrMode').checked;
         p.DispatcharrBaseUrl = document.getElementById('txtDispatcharrBaseUrl').value.trim().replace(/\/$/, '');
         p.GroupMoviesByTmdbId = document.getElementById('chkGroupMoviesByTmdbId').checked;
+        p.VersionLanguageRules = document.getElementById('txtVersionLanguageRules').value;
+        p.VersionLanguageDefault = document.getElementById('txtVersionLanguageDefault').value.trim();
+        p.OneStreamPerVersionLabel = document.getElementById('chkOneStreamPerVersionLabel').checked;
         p.DispatcharrApiUser = document.getElementById('txtDispatcharrApiUser').value.trim();
         p.DispatcharrApiPass = document.getElementById('txtDispatcharrApiPass').value.trim();
     },
@@ -336,6 +387,24 @@ var XtreamLibraryConfig = (function () {
             document.getElementById('txtSyncInterval').value = config.SyncIntervalMinutes || 60;
             document.getElementById('chkTriggerScan').checked = config.TriggerLibraryScan === true;
             document.getElementById('chkEnableMetadataLookup').checked = config.EnableMetadataLookup !== false;
+            // Same rule as the server: a code it has no table for means off.
+            var genreLanguage = String(config.GenreLanguage || '').trim().toLowerCase().split(/[-_]/)[0];
+            document.getElementById('selGenreLanguage').value =
+                ['en', 'nl'].indexOf(genreLanguage) >= 0 ? genreLanguage : '';
+            document.getElementById('txtGenreMappings').value = config.GenreMappings || '';
+            document.getElementById('chkOmitGenresWhenTmdbIdKnown').checked = config.OmitGenresWhenTmdbIdKnown === true;
+            document.getElementById('chkEnableLibraryBadge').checked = config.EnableLibraryBadge === true;
+            document.getElementById('txtLibraryBadgeText').value = config.LibraryBadgeText || 'IPTV';
+            // Same rule as the server: any letter case, anything else is bottom right.
+            var badgeCorner = String(config.LibraryBadgeCorner || '').toLowerCase();
+            document.getElementById('selLibraryBadgeCorner').value =
+                ['TopLeft', 'TopRight', 'BottomLeft', 'BottomRight'].filter(function (c) {
+                    return c.toLowerCase() === badgeCorner;
+                })[0] || 'BottomRight';
+            document.getElementById('chkLibraryBadgeOnMovies').checked = config.LibraryBadgeOnMovies !== false;
+            document.getElementById('chkLibraryBadgeOnSeries').checked = config.LibraryBadgeOnSeries !== false;
+            document.getElementById('chkLibraryBadgeOnSeasons').checked = config.LibraryBadgeOnSeasons !== false;
+            document.getElementById('chkLibraryBadgeOnEpisodes').checked = config.LibraryBadgeOnEpisodes !== false;
             document.getElementById('chkUseBetaChannel').checked = config.UseBetaChannel === true;
             document.getElementById('txtMetadataParallelism').value = config.MetadataParallelism || 3;
 
@@ -350,6 +419,8 @@ var XtreamLibraryConfig = (function () {
             document.getElementById('chkEnableLiveTv').checked = config.EnableLiveTv || false;
             document.getElementById('chkEnableNativeTuner').checked = config.EnableNativeTuner || false;
             document.getElementById('chkEnableEpg').checked = config.EnableEpg !== false;
+            document.getElementById('chkPreferPortraitProgramImages').checked = config.PreferPortraitProgramImages !== false;
+            document.getElementById('chkIncludeProgramImages').checked = config.IncludeProgramImages !== false;
             document.getElementById('selLiveTvOutputFormat').value = config.LiveTvOutputFormat || 'ts';
             document.getElementById('chkIncludeAdultChannels').checked = config.IncludeAdultChannels || false;
             document.getElementById('txtM3UCacheMinutes').value = config.M3UCacheMinutes || 15;
@@ -371,6 +442,8 @@ var XtreamLibraryConfig = (function () {
             // Title cleaning
             document.getElementById('chkEnableChannelNameCleaning').checked = config.EnableChannelNameCleaning !== false;
             document.getElementById('chkLiveTvNumberByCategory').checked = config.LiveTvNumberByCategory === true;
+            document.getElementById('chkLiveTvCategoryAsTag').checked = config.LiveTvCategoryAsTag === true;
+            document.getElementById('chkLiveTvTreatAsLocal').checked = config.LiveTvTreatAsLocal === true;
             document.getElementById('txtChannelRemoveTerms').value = config.ChannelRemoveTerms || '';
 
             // Channel overrides
@@ -449,6 +522,16 @@ var XtreamLibraryConfig = (function () {
             config.SyncIntervalMinutes = parseInt(document.getElementById('txtSyncInterval').value) || 60;
             config.TriggerLibraryScan = document.getElementById('chkTriggerScan').checked;
             config.EnableMetadataLookup = document.getElementById('chkEnableMetadataLookup').checked;
+            config.GenreLanguage = document.getElementById('selGenreLanguage').value || '';
+            config.GenreMappings = document.getElementById('txtGenreMappings').value;
+            config.OmitGenresWhenTmdbIdKnown = document.getElementById('chkOmitGenresWhenTmdbIdKnown').checked;
+            config.EnableLibraryBadge = document.getElementById('chkEnableLibraryBadge').checked;
+            config.LibraryBadgeText = (document.getElementById('txtLibraryBadgeText').value || '').trim() || 'IPTV';
+            config.LibraryBadgeCorner = document.getElementById('selLibraryBadgeCorner').value || 'BottomRight';
+            config.LibraryBadgeOnMovies = document.getElementById('chkLibraryBadgeOnMovies').checked;
+            config.LibraryBadgeOnSeries = document.getElementById('chkLibraryBadgeOnSeries').checked;
+            config.LibraryBadgeOnSeasons = document.getElementById('chkLibraryBadgeOnSeasons').checked;
+            config.LibraryBadgeOnEpisodes = document.getElementById('chkLibraryBadgeOnEpisodes').checked;
             config.UseBetaChannel = document.getElementById('chkUseBetaChannel').checked;
             config.MetadataParallelism = parseInt(document.getElementById('txtMetadataParallelism').value) || 3;
 
@@ -462,6 +545,8 @@ var XtreamLibraryConfig = (function () {
             config.EnableLiveTv = document.getElementById('chkEnableLiveTv').checked;
             config.EnableNativeTuner = document.getElementById('chkEnableNativeTuner').checked;
             config.EnableEpg = document.getElementById('chkEnableEpg').checked;
+            config.PreferPortraitProgramImages = document.getElementById('chkPreferPortraitProgramImages').checked;
+            config.IncludeProgramImages = document.getElementById('chkIncludeProgramImages').checked;
             config.LiveTvOutputFormat = document.getElementById('selLiveTvOutputFormat').value;
             config.IncludeAdultChannels = document.getElementById('chkIncludeAdultChannels').checked;
             config.M3UCacheMinutes = parseInt(document.getElementById('txtM3UCacheMinutes').value) || 15;
@@ -477,6 +562,8 @@ var XtreamLibraryConfig = (function () {
             // Title cleaning
             config.EnableChannelNameCleaning = document.getElementById('chkEnableChannelNameCleaning').checked;
             config.LiveTvNumberByCategory = document.getElementById('chkLiveTvNumberByCategory').checked;
+            config.LiveTvCategoryAsTag = document.getElementById('chkLiveTvCategoryAsTag').checked;
+            config.LiveTvTreatAsLocal = document.getElementById('chkLiveTvTreatAsLocal').checked;
             config.ChannelRemoveTerms = document.getElementById('txtChannelRemoveTerms').value;
 
             // Channel overrides
@@ -1198,6 +1285,20 @@ var XtreamLibraryConfig = (function () {
             html += '</div>';
         }
 
+        // Items whose category failed to load or came back empty this run, kept instead of
+        // deleted (GitHub #171). The log names the categories.
+        var keptMovies = result.MoviesKeptForUnreadCategories || 0;
+        var keptSeries = result.SeriesKeptForUnreadCategories || 0;
+        if (keptMovies + keptSeries > 0) {
+            var keptParts = [];
+            if (keptMovies > 0) keptParts.push(keptMovies.toLocaleString() + ' movies');
+            if (keptSeries > 0) keptParts.push(keptSeries.toLocaleString() + ' series');
+            html += '<div class="sync-warning-panel">';
+            html += '<div class="sync-warning-title">Kept ' + keptParts.join(' and ') + ' from categories the provider did not list this time</div>';
+            html += '<div class="sync-warning-detail">Those categories failed to load or came back empty. Their items stay until the categories answer again, or are removed once a category has been empty for longer than the full sync interval. The server log names the categories.</div>';
+            html += '</div>';
+        }
+
         html += '<br/><br/>';
         html += '<strong>Movies</strong><br/>';
         html += '&nbsp;&nbsp;Total: ' + (result.TotalMovies || (result.MoviesCreated + result.MoviesSkipped)) + '<br/>';
@@ -1298,6 +1399,7 @@ var XtreamLibraryConfig = (function () {
         const statusSpan = document.getElementById('vodCategoryLoadStatus');
         statusSpan.innerHTML = '<span style="color: orange;">Loading...</span>';
         const self = this;
+        const generation = this.categoryLoadGeneration;
 
         fetch(ApiClient.getUrl('XtreamLibrary/Categories/Vod') + '?providerIndex=' + this.activeProviderIndex, {
             method: 'GET',
@@ -1307,6 +1409,10 @@ var XtreamLibraryConfig = (function () {
         }).then(function (r) {
             return r.ok ? r.json() : Promise.reject(r);
         }).then(function (categories) {
+            if (generation !== self.categoryLoadGeneration) {
+                return;
+            }
+
             self.vodCategories = categories || [];
             var mode = document.getElementById('selMovieFolderMode').value;
             if (mode === 'Single') {
@@ -1318,6 +1424,10 @@ var XtreamLibraryConfig = (function () {
             }
             statusSpan.innerHTML = '<span style="color: green;">Loaded ' + self.vodCategories.length + ' categories</span>';
         }).catch(function (error) {
+            if (generation !== self.categoryLoadGeneration) {
+                return;
+            }
+
             console.error('Failed to load VOD categories:', error);
             statusSpan.innerHTML = '<span style="color: red;">Failed to load. Check credentials.</span>';
         });
@@ -1327,6 +1437,7 @@ var XtreamLibraryConfig = (function () {
         const statusSpan = document.getElementById('seriesCategoryLoadStatus');
         statusSpan.innerHTML = '<span style="color: orange;">Loading...</span>';
         const self = this;
+        const generation = this.categoryLoadGeneration;
 
         fetch(ApiClient.getUrl('XtreamLibrary/Categories/Series') + '?providerIndex=' + this.activeProviderIndex, {
             method: 'GET',
@@ -1336,6 +1447,10 @@ var XtreamLibraryConfig = (function () {
         }).then(function (r) {
             return r.ok ? r.json() : Promise.reject(r);
         }).then(function (categories) {
+            if (generation !== self.categoryLoadGeneration) {
+                return;
+            }
+
             self.seriesCategories = categories || [];
             var mode = document.getElementById('selSeriesFolderMode').value;
             if (mode === 'Single') {
@@ -1347,6 +1462,10 @@ var XtreamLibraryConfig = (function () {
             }
             statusSpan.innerHTML = '<span style="color: green;">Loaded ' + self.seriesCategories.length + ' categories</span>';
         }).catch(function (error) {
+            if (generation !== self.categoryLoadGeneration) {
+                return;
+            }
+
             console.error('Failed to load Series categories:', error);
             statusSpan.innerHTML = '<span style="color: red;">Failed to load. Check credentials.</span>';
         });
@@ -1580,14 +1699,15 @@ var XtreamLibraryConfig = (function () {
         const excluded = {};
         self.excludedLiveStreamIds.forEach(function (id) { excluded[id] = true; });
 
-        // If the parent category isn't selected, the whole category is skipped at sync time —
+        // If the parent category doesn't sync, the whole category is skipped at sync time —
         // reflect that in the UI so per-channel checkboxes don't show as ticked when they
         // won't actually sync. Without this, Deselect-All-Categories clears the exclusion
         // list and every channel underneath would pop back on as "checked", which is what
-        // Estarna reported on issue #46 against v1.35.1.
+        // Estarna reported on issue #46 against v1.35.1. A channel checkbox means "syncs" in
+        // every mode, so it reads the category through the mode (GitHub #195).
         const categoryCb = document.querySelector(
             'input[data-category-type="live"][data-category-id="' + categoryId + '"]');
-        const categorySelected = categoryCb ? categoryCb.checked : false;
+        const categorySyncs = categoryCb ? self.liveCategorySyncs(categoryCb.checked) : false;
 
         let html = '';
         html += '<div style="margin: 4px 0;">';
@@ -1596,13 +1716,16 @@ var XtreamLibraryConfig = (function () {
         html += '<button type="button" class="live-ch-deselect-all" data-cat-id="' + categoryId + '" ';
         html += 'style="background: none; border: 1px solid rgba(255,255,255,0.2); color: inherit; cursor: pointer; padding: 2px 8px; border-radius: 3px;">Deselect all</button>';
         html += '<small style="opacity: 0.6; margin-left: 10px;">' + channels.length + ' channels</small>';
-        if (!categorySelected) {
-            html += '<small style="opacity: 0.6; margin-left: 10px; font-style: italic;">Category is deselected — tick a channel or the category to include it.</small>';
+        if (!categorySyncs) {
+            const note = self.getLiveChannelMode() === 'ExcludeSelected'
+                ? 'Category is excluded — tick a channel to sync only that channel, or untick the category.'
+                : 'Category is deselected — tick a channel or the category to include it.';
+            html += '<small style="opacity: 0.6; margin-left: 10px; font-style: italic;">' + note + '</small>';
         }
         html += '</div>';
 
         channels.forEach(function (channel) {
-            const isChecked = categorySelected && !excluded[channel.StreamId] ? 'checked' : '';
+            const isChecked = categorySyncs && !excluded[channel.StreamId] ? 'checked' : '';
             html += '<div class="checkboxContainer" style="margin: 2px 0;">';
             html += '<label class="emby-checkbox-label">';
             html += '<input is="emby-checkbox" type="checkbox" class="live-channel-cb" ';
@@ -1619,21 +1742,15 @@ var XtreamLibraryConfig = (function () {
         panel.querySelectorAll('.live-channel-cb').forEach(function (cb) {
             cb.addEventListener('change', function () {
                 const streamId = parseInt(cb.getAttribute('data-stream-id'));
-                // Ticking a channel under a deselected category implies the user wants the
-                // category included — auto-tick the parent so the channel actually syncs.
-                if (cb.checked && categoryCb && !categoryCb.checked) {
-                    categoryCb.checked = true;
-                    self.updateLiveCategoryCounter();
-                }
-                self.updateLiveExclusion(streamId, !cb.checked);
+                self.setLiveChannelSynced(categoryId, streamId, cb.checked, categoryCb);
             });
         });
 
         const selectAll = panel.querySelector('.live-ch-select-all');
         if (selectAll) {
             selectAll.addEventListener('click', function () {
-                if (categoryCb && !categoryCb.checked) {
-                    categoryCb.checked = true;
+                if (categoryCb && !self.liveCategorySyncs(categoryCb.checked)) {
+                    categoryCb.checked = !categoryCb.checked;
                     self.updateLiveCategoryCounter();
                 }
                 panel.querySelectorAll('.live-channel-cb').forEach(function (cb) {
@@ -1655,6 +1772,63 @@ var XtreamLibraryConfig = (function () {
                 });
             });
         }
+    },
+
+    /**
+     * Whether a category's channels sync when its checkbox has the given state. A ticked category
+     * means "sync" in Custom mode and "skip" in ExcludeSelected mode (#79), so the channel
+     * checkboxes under it, which always mean "syncs", read it through the mode (GitHub #195).
+     */
+    liveCategorySyncs: function (categoryTicked) {
+        return this.getLiveChannelMode() === 'ExcludeSelected' ? !categoryTicked : categoryTicked;
+    },
+
+    /**
+     * A channel was ticked or unticked in an expanded category panel. Ticking one under a category
+     * that does not sync switches the category on, and then only that channel may follow: its
+     * siblings go on the exclusion list. Before, only the ticked channel came off the list, so
+     * saving brought in the whole category (GitHub #195). Exclusions are by stream id and apply in
+     * every category, so a sibling that already syncs through another loaded category is left alone.
+     */
+    setLiveChannelSynced: function (categoryId, streamId, synced, categoryCb) {
+        const self = this;
+        if (synced && categoryCb && !self.liveCategorySyncs(categoryCb.checked)) {
+            const syncingElsewhere = self.liveStreamsSyncingOutside(categoryId);
+            categoryCb.checked = !categoryCb.checked;
+            self.updateLiveCategoryCounter();
+            (self.liveChannelsByCategory[categoryId] || []).forEach(function (channel) {
+                if (!syncingElsewhere[channel.StreamId]) {
+                    self.updateLiveExclusion(channel.StreamId, true);
+                }
+            });
+        }
+
+        self.updateLiveExclusion(streamId, !synced);
+    },
+
+    /**
+     * The stream ids that sync through a loaded category other than the given one. Only categories
+     * whose channel list has been fetched are known; a stream listed in an unloaded one can still
+     * be excluded by a sibling exclusion.
+     */
+    liveStreamsSyncingOutside: function (categoryId) {
+        const self = this;
+        const excluded = {};
+        self.excludedLiveStreamIds.forEach(function (id) { excluded[id] = true; });
+        const syncing = {};
+        Object.keys(self.liveChannelsByCategory).forEach(function (key) {
+            const otherId = parseInt(key);
+            if (otherId === categoryId) return;
+            const cb = document.querySelector(
+                'input[data-category-type="live"][data-category-id="' + otherId + '"]');
+            if (!cb || !self.liveCategorySyncs(cb.checked)) return;
+            (self.liveChannelsByCategory[otherId] || []).forEach(function (channel) {
+                if (!excluded[channel.StreamId]) {
+                    syncing[channel.StreamId] = true;
+                }
+            });
+        });
+        return syncing;
     },
 
     updateLiveExclusion: function (streamId, shouldBeExcluded) {
@@ -1700,6 +1874,7 @@ var XtreamLibraryConfig = (function () {
 
         const endpoint = type === 'vod' ? 'XtreamLibrary/Streams/Vod' : 'XtreamLibrary/Series/List';
         const label = type === 'vod' ? 'movies' : 'series';
+        const generation = self.categoryLoadGeneration;
         panel.innerHTML = '<div class="fieldDescription" style="padding: 4px 0;">Loading ' + label + '...</div>';
 
         fetch(ApiClient.getUrl(endpoint) + '?categoryId=' + encodeURIComponent(categoryId) + '&providerIndex=' + self.activeProviderIndex, {
@@ -1710,10 +1885,19 @@ var XtreamLibraryConfig = (function () {
                 return r.json();
             })
             .then(function (items) {
+                // Items of the provider shown before must not land in this one's cache.
+                if (generation !== self.categoryLoadGeneration) {
+                    return;
+                }
+
                 self.contentItemsByCategory[type][categoryId] = items || [];
                 self.renderContentItems(type, categoryId);
             })
             .catch(function (error) {
+                if (generation !== self.categoryLoadGeneration) {
+                    return;
+                }
+
                 console.error('Failed to load ' + label + ' for category ' + categoryId + ':', error);
                 panel.innerHTML = '<div style="color: #d33; padding: 4px 0;">Failed to load ' + label + '. ' +
                     '<button type="button" class="content-item-retry" data-cat-id="' + categoryId + '" data-content-type="' + type + '" ' +
@@ -1938,7 +2122,9 @@ var XtreamLibraryConfig = (function () {
     redrawExpandedLiveChannelPanels: function () {
         const self = this;
         Object.keys(self.expandedLiveCategories).forEach(function (categoryId) {
-            if (self.expandedLiveCategories[categoryId]) {
+            // A panel without a channel list is still loading or shows its Retry button; drawing
+            // it now would replace either with "No channels in this category".
+            if (self.expandedLiveCategories[categoryId] && self.liveChannelsByCategory[categoryId]) {
                 self.renderLiveChannels(parseInt(categoryId));
             }
         });
@@ -2143,6 +2329,12 @@ var XtreamLibraryConfig = (function () {
         document.getElementById('dispatcharrSettings').style.display = enabled ? 'block' : 'none';
     },
 
+    // Language labels only matter for grouped films; hidden otherwise, and kept on save either way.
+    updateVersionLanguageVisibility: function () {
+        const grouped = document.getElementById('chkGroupMoviesByTmdbId').checked;
+        document.getElementById('versionLanguageSettings').style.display = grouped ? '' : 'none';
+    },
+
     updateOrphanSafetyThresholdVisibility: function () {
         const enabled = document.getElementById('chkCleanupOrphans').checked;
         document.getElementById('orphanSafetyThresholdSettings').style.display = enabled ? 'block' : 'none';
@@ -2208,6 +2400,140 @@ var XtreamLibraryConfig = (function () {
             }
         }).catch(function (error) {
             console.error('ClearMetadataCache error:', error);
+            statusSpan.innerHTML = '<span style="color: red;">Failed: ' + XtreamLibraryConfig.escapeHtml(error.message || 'Check console for details') + '</span>';
+        });
+    },
+
+    // Counts for the genre rewrite: one sentence about the NFO files, one about the items in
+    // Jellyfin. Reasons come from the server's enum names.
+    genreRewriteSummary: function (data) {
+        var parts = [
+            (data.DryRun ? 'Dry run: ' : '') + 'scanned ' + (data.Scanned || 0),
+            (data.DryRun ? 'would change ' : 'changed ') + (data.Changed || 0),
+            'unchanged ' + (data.Unchanged || 0)
+        ];
+        var skipped = data.Skipped || {};
+        Object.keys(skipped).sort().forEach(function (reason) {
+            parts.push('skipped (' + reason.replace(/^Skipped/, '') + ') ' + skipped[reason]);
+        });
+        if (data.StoppedAtLimit) {
+            parts.push('stopped at the limit');
+        }
+        if (data.StoppedForSync) {
+            parts.push('stopped because a sync started');
+        }
+        var folders = data.FolderProblems || {};
+        Object.keys(folders).sort().forEach(function (reason) {
+            parts.push('folders not walked (' + reason + ') ' + folders[reason]);
+        });
+        if (data.StoppedForScan) {
+            parts.push('stopped because a library scan started');
+        }
+        var items = [(data.DryRun ? 'would change ' : 'changed ') + (data.ItemsChanged || 0)];
+        if (data.VersionsChanged) {
+            items.push((data.DryRun ? 'would change ' : 'changed ') + data.VersionsChanged + ' other movie version(s)');
+        }
+        var left = data.ItemsLeft || {};
+        Object.keys(left).sort().forEach(function (reason) {
+            items.push('left alone (' + (XtreamLibraryConfig.genreItemReasons[reason] || reason) + ') ' + left[reason]);
+        });
+        if (data.VersionsLeft) {
+            items.push('left alone (other movie versions: locked, other genres, or an NFO that is newer or whose date cannot be read) ' + data.VersionsLeft);
+        }
+        // Not "left alone": nothing had to change for these.
+        var noChange = data.ItemsNoChangeNeeded || {};
+        Object.keys(noChange).sort().forEach(function (reason) {
+            items.push('no change needed (' + (XtreamLibraryConfig.genreItemReasons[reason] || reason) + ') ' + noChange[reason]);
+        });
+        if (data.ItemFailures) {
+            items.push('FAILED ' + data.ItemFailures);
+        }
+        return 'NFO files: ' + parts.join(', ') + '. Items in Jellyfin: ' + items.join(', ') + '.';
+    },
+
+    genreItemReasons: {
+        AlreadyRight: 'already has the genres',
+        Locked: 'locked in Jellyfin',
+        WebImage: 'Jellyfin has not stored an image of it yet',
+        WaitingForScan: 'NFO is newer, the next library scan reads it',
+        OtherGenres: 'has other genres, maybe edited by hand',
+        LeftToProviders: 'genres left to Jellyfin',
+        NotInJellyfin: 'not in Jellyfin yet',
+        NfoNotRead: 'Jellyfin does not read this NFO'
+    },
+
+    // Whether something went wrong, so the result is not shown as a success.
+    genreRewriteFailed: function (data) {
+        return (data.ItemFailures || 0) > 0
+            || ((data.Skipped || {}).SkippedIoError || 0) > 0
+            || ((data.FolderProblems || {}).Unreadable || 0) > 0;
+    },
+
+    // The result as HTML: the counts, an error when something failed, and the first file names.
+    genreRewriteHtml: function (data) {
+        var failed = XtreamLibraryConfig.genreRewriteFailed(data);
+        // A missing folder is normal for a library with only movies or only series, but it can
+        // also be a share that is not mounted, so it is no success either.
+        var partial = Object.keys(data.FolderProblems || {}).length > 0;
+        var webImages = ((data.ItemsLeft || {}).WebImage || 0) > 0;
+        var html = '<span style="color: ' + (failed ? 'red' : partial || webImages ? 'orange' : 'green') + ';">'
+            + (failed ? 'Not everything worked. Look in the Jellyfin log, then run it again.<br>' : '')
+            + (partial ? 'Not all library folders were looked at.<br>' : '')
+            + (webImages ? 'Some items were left alone with their NFO, because Jellyfin has not stored an image of them yet.<br>' : '')
+            + XtreamLibraryConfig.escapeHtml(XtreamLibraryConfig.genreRewriteSummary(data)) + '</span>';
+        [
+            ['Failed in Jellyfin:', data.FailedFiles],
+            ['Item left alone because it has other genres; to change them, edit them in Jellyfin:', data.OtherGenresFiles],
+            [data.DryRun ? 'NFO files that would change:' : 'Changed NFO files:', data.ChangedFiles]
+        ].forEach(function (list) {
+            if ((list[1] || []).length > 0) {
+                html += '<br><br>' + list[0] + '<br>' + list[1].map(XtreamLibraryConfig.escapeHtml).join('<br>');
+            }
+        });
+        return html;
+    },
+
+    // A whole number of files, 0 meaning no limit; null for anything else (empty, negative,
+    // fractional, text).
+    parseGenreRewriteLimit: function (value) {
+        var text = String(value === undefined || value === null ? '' : value).trim();
+        return /^[0-9]+$/.test(text) ? parseInt(text, 10) : null;
+    },
+
+    rewriteGenres: function () {
+        var statusSpan = document.getElementById('genreRewriteStatus');
+        var dryRun = document.getElementById('chkGenreRewriteDryRun').checked;
+        var limit = XtreamLibraryConfig.parseGenreRewriteLimit(document.getElementById('txtGenreRewriteLimit').value);
+        if (limit === null) {
+            // Never fall back to "no limit": a trial with a mistyped limit would rewrite everything.
+            statusSpan.innerHTML = '<span style="color: red;">Enter a whole number, or 0 for no limit.</span>';
+            return;
+        }
+        var scope = document.getElementById('selGenreRewriteScope').value || 'All';
+        if (!dryRun && !window.confirm('Rewrite the genres of existing NFO files and their items in Jellyfin with the saved genre settings? There is no undo.'
+            + (limit > 0 ? ' At most ' + limit + (limit === 1 ? ' movie or series is changed.' : ' movies and series are changed.') : ''))) {
+            return;
+        }
+        statusSpan.innerHTML = '<span style="color: orange;">Working...</span>';
+        var query = 'dryRun=' + dryRun + '&limit=' + limit + '&scope=' + encodeURIComponent(scope);
+        fetch(ApiClient.getUrl('XtreamLibrary/RewriteGenres') + '?' + query, {
+            method: 'POST',
+            headers: {
+                'Authorization': 'MediaBrowser Token=' + ApiClient.accessToken()
+            }
+        }).then(function (response) {
+            return response.json().then(function (data) {
+                return { ok: response.ok, data: data };
+            });
+        }).then(function (r) {
+            if (r.ok) {
+                statusSpan.innerHTML = XtreamLibraryConfig.genreRewriteHtml(r.data);
+            } else {
+                statusSpan.innerHTML = '<span style="color: red;">'
+                    + XtreamLibraryConfig.escapeHtml((r.data && r.data.Message) || 'Failed.') + '</span>';
+            }
+        }).catch(function (error) {
+            console.error('RewriteGenres error:', error);
             statusSpan.innerHTML = '<span style="color: red;">Failed: ' + XtreamLibraryConfig.escapeHtml(error.message || 'Check console for details') + '</span>';
         });
     },
@@ -2868,6 +3194,13 @@ function initXtreamLibraryConfig() {
         });
     }
 
+    var chkGroupMoviesByTmdbId = document.getElementById('chkGroupMoviesByTmdbId');
+    if (chkGroupMoviesByTmdbId) {
+        chkGroupMoviesByTmdbId.addEventListener('change', function () {
+            XtreamLibraryConfig.updateVersionLanguageVisibility();
+        });
+    }
+
     var chkEnableLiveTv = document.getElementById('chkEnableLiveTv');
     if (chkEnableLiveTv) {
         chkEnableLiveTv.addEventListener('change', function () {
@@ -2926,6 +3259,14 @@ function initXtreamLibraryConfig() {
         btnClearMetadataCache.addEventListener('click', function (e) {
             e.preventDefault();
             XtreamLibraryConfig.clearMetadataCache();
+        });
+    }
+
+    var btnRewriteGenres = document.getElementById('btnRewriteGenres');
+    if (btnRewriteGenres) {
+        btnRewriteGenres.addEventListener('click', function (e) {
+            e.preventDefault();
+            XtreamLibraryConfig.rewriteGenres();
         });
     }
 
@@ -2997,6 +3338,8 @@ function initXtreamLibraryConfig() {
     for (var i = 0; i < liveModeRadios.length; i++) {
         liveModeRadios[i].addEventListener('change', function () {
             XtreamLibraryConfig.updateLiveChannelModeVisibility();
+            // Whether a channel box shows ticked depends on the mode (GitHub #195).
+            XtreamLibraryConfig.redrawExpandedLiveChannelPanels();
 
             // The auto-load on page open reads the *saved* mode, so switching into a mode that
             // needs the category list would otherwise reveal an empty panel until the user found
@@ -3058,16 +3401,8 @@ function initXtreamLibraryConfig() {
     if (btnRemoveProvider) {
         btnRemoveProvider.addEventListener('click', function (e) {
             e.preventDefault();
-            if (XtreamLibraryConfig.providers.length <= 1) {
-                Dashboard.alert('At least one provider is required.');
-                return;
-            }
-            var idx = XtreamLibraryConfig.activeProviderIndex;
-            var name = XtreamLibraryConfig.providers[idx].Name || ('Provider ' + (idx + 1));
-            if (!confirm('Remove "' + name + '"? This cannot be undone.')) return;
-            XtreamLibraryConfig.providers.splice(idx, 1);
-            XtreamLibraryConfig.renderProviderSelector();
-            XtreamLibraryConfig.loadProviderIntoUI(0);
+            if (!confirm(XtreamLibraryConfig.removeProviderPrompt())) return;
+            XtreamLibraryConfig.removeActiveProvider();
         });
     }
 

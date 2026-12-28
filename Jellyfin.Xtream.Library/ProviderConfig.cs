@@ -65,6 +65,21 @@ public class ProviderConfig
     /// </summary>
     public string LibraryPath { get; set; } = "/config/xtream-library";
 
+    /// <summary>
+    /// Gets <see cref="LibraryPath"/> in the form used to tell whether two providers write to the
+    /// same folder: trimmed, without trailing separators, so "/media" and "/media/" are the same
+    /// folder. A path made only of separators stays "/", and a blank path stays empty. Never saved.
+    /// </summary>
+    public string EffectiveLibraryPath
+    {
+        get
+        {
+            string path = (LibraryPath ?? string.Empty).Trim();
+            string trimmed = path.TrimEnd('/', '\\');
+            return trimmed.Length == 0 && path.Length > 0 ? "/" : trimmed;
+        }
+    }
+
     // =====================
     // Content
     // =====================
@@ -215,6 +230,41 @@ public class ProviderConfig
     /// </para>
     /// </summary>
     public bool GroupMoviesByTmdbId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the rules that give a movie version a language label, one rule per line as
+    /// "regex=LABEL". Rules are matched against the names of the categories the stream sits in (the
+    /// stream name is only read when no category is known); the first rule in list order that
+    /// matches wins.
+    /// <para>
+    /// The label is written in front of the quality label ("DE", "EN HEVC 4K"), so versions of one
+    /// film grouped into a folder can be told apart in Jellyfin's version picker. Empty rules give no
+    /// language labels, and so keep the earlier file names, only while
+    /// <see cref="VersionLanguageDefault"/> is empty too; otherwise every stream gets that default.
+    /// </para>
+    /// </summary>
+    public string VersionLanguageRules { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the language label used when no rule in <see cref="VersionLanguageRules"/>
+    /// matches. Empty leaves such a stream without a language label.
+    /// </summary>
+    public string VersionLanguageDefault { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a grouped film keeps only one stream per version
+    /// label. When two streams of one film end up with the same label ("DE" from two catalogues),
+    /// only the one with the lowest stream id is written; the other's file, which would otherwise
+    /// carry its stream id ("… - DE - 813658.strm"), is not written and an earlier one is removed.
+    /// <para>
+    /// Only applies with <see cref="GroupMoviesByTmdbId"/> on and a language label set, and not to
+    /// Dispatcharr's per-provider files. When the stream holding a label leaves the provider, or a
+    /// stream with a lower id arrives, the file is rewritten in place for the new stream, so the
+    /// Jellyfin item stays the same. The cost: the dropped streams are no longer there as a spare
+    /// when the kept one stops working while the provider still lists it.
+    /// </para>
+    /// </summary>
+    public bool OneStreamPerVersionLabel { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether Dispatcharr mode is enabled.

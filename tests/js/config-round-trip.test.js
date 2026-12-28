@@ -53,6 +53,9 @@ function fixture() {
         EnableDispatcharrMode: true,
         DispatcharrBaseUrl: 'http://dispatcharr' + n + '.example:9191',
         GroupMoviesByTmdbId: true,
+        VersionLanguageRules: '^DE\\b=DE' + n,
+        VersionLanguageDefault: 'EN' + n,
+        OneStreamPerVersionLabel: n % 2 === 0,
         DispatcharrApiUser: 'admin' + n,
         DispatcharrApiPass: 'secret' + n,
         EnableIncrementalSync: false,
@@ -75,6 +78,9 @@ function fixture() {
         EnableMetadataLookup: false,
         UseBetaChannel: true,
         MetadataParallelism: 6,
+        GenreLanguage: 'en',
+        GenreMappings: 'Sci Fi=Science Fiction\nUnwanted=',
+        OmitGenresWhenTmdbIdKnown: true,
         SyncScheduleType: 'Daily',
         SyncDailyHour: 0,
         SyncDailyMinute: 30,
@@ -92,6 +98,9 @@ function fixture() {
         LiveChannelMode: 'ExcludeSelected',
         EnableChannelNameCleaning: false,
         LiveTvNumberByCategory: true,
+        LiveTvCategoryAsTag: true,
+        LiveTvTreatAsLocal: true,
+        IncludeProgramImages: false,
         ChannelRemoveTerms: 'HD\nFHD',
         ChannelOverrides: '123=Name',
         LiveTvEndpointAllowedIps: '127.0.0.1\n::1',
@@ -102,6 +111,13 @@ function fixture() {
         ShowCatchupInJellyfin: true,
         CatchupBlockMinutes: 0,
         CatchupTimeShiftMinutes: -60,
+        EnableLibraryBadge: true,
+        LibraryBadgeText: 'STREAM',
+        LibraryBadgeCorner: 'TopLeft',
+        LibraryBadgeOnMovies: false,
+        LibraryBadgeOnSeries: false,
+        LibraryBadgeOnSeasons: false,
+        LibraryBadgeOnEpisodes: false,
         // Not on the page at all; it has to survive because saveConfig starts from the stored copy.
         SomeFieldThePageNeverShows: 'kept',
     };
@@ -249,6 +265,29 @@ test('a drawn category list is still read, so clearing every tick is saved', asy
     assert.deepStrictEqual(saved.Providers[0].SelectedSeriesCategoryIds, [13]);
 });
 
+test('language version labels are shown on load, hidden without grouping, and an edit is saved', async () => {
+    const stored = fixture();
+    const { saved, page } = await roundTrip(stored, (cfg, pg) => {
+        assert.strictEqual(pg.elements.txtVersionLanguageRules.value, stored.Providers[0].VersionLanguageRules);
+        assert.strictEqual(pg.elements.txtVersionLanguageDefault.value, stored.Providers[0].VersionLanguageDefault);
+        assert.strictEqual(pg.elements.chkOneStreamPerVersionLabel.checked, stored.Providers[0].OneStreamPerVersionLabel);
+        pg.elements.chkOneStreamPerVersionLabel.checked = !stored.Providers[0].OneStreamPerVersionLabel;
+        pg.elements.txtVersionLanguageRules.value = '^DE\\b=DE\n^FIFA\\+=EN';
+        pg.elements.txtVersionLanguageDefault.value = 'EN';
+    });
+    assert.strictEqual(saved.Providers[0].VersionLanguageRules, '^DE\\b=DE\n^FIFA\\+=EN');
+    assert.strictEqual(saved.Providers[0].VersionLanguageDefault, 'EN');
+    assert.strictEqual(saved.Providers[0].OneStreamPerVersionLabel, !stored.Providers[0].OneStreamPerVersionLabel);
+    assert.strictEqual(page.elements.versionLanguageSettings.style.display, '');
+
+    const ungrouped = fixture();
+    ungrouped.Providers[0].GroupMoviesByTmdbId = false;
+    const off = await roundTrip(ungrouped);
+    assert.strictEqual(off.page.elements.versionLanguageSettings.style.display, 'none');
+    assert.strictEqual(off.saved.Providers[0].VersionLanguageRules, ungrouped.Providers[0].VersionLanguageRules,
+        'hidden rules must survive a save');
+});
+
 // Settings page behaviour (round 2, step B). These use the same page as the round trips above.
 
 test('picking the M3U tuner turns publishing on; picking native leaves it as it was', async () => {
@@ -369,4 +408,13 @@ test('the native tuner hint says when the playlists are still published', async 
     page.elements.chkPublishLiveTvPlaylists.checked = false;
     cfg.updateTunerHint();
     assert.doesNotMatch(page.elements.tunerChoiceHint.innerHTML, /still on/);
+});
+
+test('the badge corner is read in any letter case, and an unknown one becomes bottom right', async () => {
+    for (const [stored, shown] of [['topright', 'TopRight'], ['BOTTOMLEFT', 'BottomLeft'], ['Middle', 'BottomRight'], [undefined, 'BottomRight']]) {
+        const config = fixture();
+        config.LibraryBadgeCorner = stored;
+        const { saved } = await roundTrip(config);
+        assert.strictEqual(saved.LibraryBadgeCorner, shown, String(stored));
+    }
 });

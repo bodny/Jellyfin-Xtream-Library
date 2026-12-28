@@ -379,6 +379,111 @@
                                 </button>
                                 <span id="metadataCacheStatus" style="margin-left: 10px;"></span>
                             </div>
+                            <div class="inputContainer" style="margin-top: 1.5em;">
+                                <label class="inputLabel inputLabelUnfocused" for="selGenreLanguage">Genre names</label>
+                                <select is="emby-select" id="selGenreLanguage" name="GenreLanguage">
+                                    <option value="">As the provider sends them</option>
+                                    <option value="en">English</option>
+                                    <option value="nl">Dutch</option>
+                                </select>
+                                <div class="fieldDescription">
+                                    Providers often send genres in several languages, so one genre shows up as Comedy, Komödie and Comédie. With a language chosen, genres the plugin knows are written under the name TMDb uses in that language, which is also what Jellyfin fetches from TMDb when the library uses that language. Genres it does not know are kept as sent; use the mappings below for those. Several genres in one field, separated by a slash (Comedy / Drama), are treated as separate genres, as Jellyfin does. Applies to NFO files the sync writes from now on: those of new movies and series, and of an existing movie when the sync adds a STRM file to it, such as a new version.
+                                </div>
+                            </div>
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="txtGenreMappings">Custom genre mappings (one per line)</label>
+                                <textarea is="emby-textarea" id="txtGenreMappings" rows="4"
+                                          placeholder="Sci Fi=Science Fiction&#10;Stand-up=Comedy&#10;Unwanted="></textarea>
+                                <div class="fieldDescription">
+                                    <code>name=genre</code>, checked before the built-in names and also used when no language is chosen. Matching ignores case, accents, spaces and punctuation. Several genres after the <code>=</code> are separated by commas or slashes; nothing after it drops the genre. A name with a slash (<code>Comedy / Drama=Dramedy</code>) applies when the provider sends exactly those genres in one field. A target is not mapped again, but a genre the built-in names know is written in the chosen language, or as the mapping of that name says if there is one.
+                                </div>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkOmitGenresWhenTmdbIdKnown" name="OmitGenresWhenTmdbIdKnown" />
+                                    <span>Let Jellyfin supply genres when a TMDb id is known</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Leaves the provider's genres out of the NFO of a movie or series that has a TMDb id. Jellyfin only fills in fields the NFO leaves empty, so this is the only way its metadata providers (TMDb, in the library's language) get to set the genres. Items without a TMDb id keep the provider's genres, with the settings above applied. Like the settings above, this applies to NFO files the sync writes from now on: those of new movies and series, and of an existing movie when the sync adds a STRM file to it, such as a new version. Use the rewrite below for all other existing items.
+                                </div>
+                            </div>
+                            <div style="margin-top: 1em;">
+                                <div class="fieldDescription" style="margin-bottom: 0.5em;">
+                                    <strong>Rewrite genres of existing movies and series.</strong> Applies the saved genre settings to the NFO files this plugin wrote earlier and, in the same step, to those movies and series in Jellyfin. No metadata refresh is needed, and only the genres change. Files that do not look like this plugin's own, or cannot be read, are skipped and counted. Locked items (or a locked Genres field) and items with an image Jellyfin has not stored yet are left alone with their NFO, and so are the genres of an item that differ from its NFO, because you may have edited them; such items are listed, and you can change their genres in Jellyfin. With the TMDb option on, items with a TMDb id keep their genres until you refresh them with "Replace all metadata".
+                                    <br><br>There is no undo: back up Jellyfin's database and the library folder first, start with a dry run, then use a limit of 1 and check the result. It does not run during a sync or a library scan. On a large library it can take several minutes; if the page loses the connection, the run stops between two files, and running it again continues. Jellyfin's list of genres is updated by the next library scan.
+                                </div>
+                                <div class="checkboxContainer">
+                                    <label class="emby-checkbox-label">
+                                        <input is="emby-checkbox" type="checkbox" id="chkGenreRewriteDryRun" checked />
+                                        <span>Dry run (count only, write nothing)</span>
+                                    </label>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="txtGenreRewriteLimit">Change at most this many movies and series (0 = no limit)</label>
+                                    <input is="emby-input" type="number" id="txtGenreRewriteLimit" min="0" step="1" value="0" />
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="selGenreRewriteScope">Files</label>
+                                    <select is="emby-select" id="selGenreRewriteScope">
+                                        <option value="All">Movies and series</option>
+                                        <option value="Movies">Movies only</option>
+                                        <option value="Series">Series only</option>
+                                    </select>
+                                </div>
+                                <button is="emby-button" type="button" id="btnRewriteGenres" class="raised">
+                                    <span>Rewrite Genres</span>
+                                </button>
+                                <div id="genreRewriteStatus" class="fieldDescription" style="margin-top: 0.5em;"></div>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription" style="margin-top: 1.5em;">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkEnableLibraryBadge" name="EnableLibraryBadge" />
+                                    <span>Show a badge on posters</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Draws a small text badge in a corner of the posters of the movies, series, seasons and episodes this plugin creates, so search results can be told apart from the same title in another library. It is drawn while the image is served; the image files are not changed, and turning it off shows the plain posters again. Takes effect without a restart; clients fetch the new posters as they next load the items.
+                                </div>
+                            </div>
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="txtLibraryBadgeText">Badge text</label>
+                                <input is="emby-input" type="text" id="txtLibraryBadgeText" name="LibraryBadgeText" maxlength="12" placeholder="IPTV" />
+                                <div class="fieldDescription">Up to 12 characters. Default: IPTV.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="selLibraryBadgeCorner">Badge corner</label>
+                                <select is="emby-select" id="selLibraryBadgeCorner" name="LibraryBadgeCorner">
+                                    <option value="TopLeft">Top left</option>
+                                    <option value="TopRight">Top right</option>
+                                    <option value="BottomLeft">Bottom left</option>
+                                    <option value="BottomRight">Bottom right</option>
+                                </select>
+                            </div>
+                            <div class="fieldDescription" style="margin-bottom: 0.5em;">Show the badge on:</div>
+                            <div class="checkboxContainer">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLibraryBadgeOnMovies" name="LibraryBadgeOnMovies" />
+                                    <span>Movies</span>
+                                </label>
+                            </div>
+                            <div class="checkboxContainer">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLibraryBadgeOnSeries" name="LibraryBadgeOnSeries" />
+                                    <span>Series</span>
+                                </label>
+                            </div>
+                            <div class="checkboxContainer">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLibraryBadgeOnSeasons" name="LibraryBadgeOnSeasons" />
+                                    <span>Seasons</span>
+                                </label>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLibraryBadgeOnEpisodes" name="LibraryBadgeOnEpisodes" />
+                                    <span>Episodes</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">Episode images are landscape; the badge is sized to the shorter side, so it looks the same as on a poster.</div>
+                            </div>
                         </div>
 
                         <div class="verticalSection">
@@ -769,6 +874,58 @@
                                     are not touched.
                                 </div>
                             </div>
+                            <div id="versionLanguageSettings">
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="txtVersionLanguageRules">Language labels for versions (one rule per line, regex=LABEL)</label>
+                                    <textarea is="emby-textarea" id="txtVersionLanguageRules" rows="4"
+                                        placeholder="^DE\b=DE" style="width: 100%; font-family: monospace;"></textarea>
+                                    <div class="fieldDescription">
+                                        Gives each version of a grouped film a language label, so the version picker
+                                        reads "DE", "EN" or "EN HEVC 4K" instead of showing two identical entries. Each
+                                        rule is a .NET regex matched against the names of the categories the stream is
+                                        in (the stream name is only read when no category is known). When a stream is in
+                                        categories of several languages, the first rule in the list that matches wins.
+                                        Files are named <code>Title (Year) [tmdbid-N] - DE.strm</code>.
+                                        <br />
+                                        Jellyfin plays the version whose label comes first alphabetically by default
+                                        ("DE" before "DE 4K" before "EN"). Resolutions are written as words (2160p
+                                        becomes 4K, 1080p FHD, 720p HD), because Jellyfin would otherwise prefer a
+                                        version with a number like 1080p in its name. Leave both this field and the
+                                        default below empty to keep the file names as they are; a default alone still
+                                        labels every stream. A rule that is not a valid regex or has no label is
+                                        skipped, and the sync log says why.
+                                        <br />
+                                        <strong>Turning labels on renames every movie file of this provider</strong>,
+                                        films with a single version included; turning them off or changing a rule
+                                        renames the files it affects. Jellyfin sees a renamed file as a new item, so
+                                        watched status, favourites and resume points of those movies are lost. Each
+                                        stream's previous file is removed as its renamed one is written. With
+                                        Dispatcharr the previous files cannot be told apart and stay until orphan
+                                        cleanup removes them, so every grouped film shows twice until then.
+                                    </div>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel inputLabelUnfocused" for="txtVersionLanguageDefault">Language label when no rule matches</label>
+                                    <input is="emby-input" type="text" id="txtVersionLanguageDefault" placeholder="EN" />
+                                    <div class="fieldDescription">
+                                        Used for streams none of the rules above match. Leave empty to give those
+                                        streams no language label.
+                                    </div>
+                                </div>
+                                <div class="checkboxContainer checkboxContainer-withDescription">
+                                    <label class="emby-checkbox-label">
+                                        <input is="emby-checkbox" type="checkbox" id="chkOneStreamPerVersionLabel" name="OneStreamPerVersionLabel" />
+                                        <span>Keep one stream per version label</span>
+                                    </label>
+                                    <div class="fieldDescription checkboxFieldDescription">
+                                        When two streams of a film get the same label, for example "DE" from two
+                                        catalogues, only the one with the lowest stream id is written and the other's
+                                        file is removed. The version picker then shows "DE" once instead of
+                                        "DE" and "DE - 813658". The trade-off: there is no spare stream left if the kept
+                                        one stops working. Needs a language label and has no effect in Dispatcharr mode; the next sync is a full one.
+                                    </div>
+                                </div>
+                            </div>
                         </div>
 
                         <div class="verticalSection">
@@ -998,6 +1155,28 @@
                                     Generate XMLTV EPG data for program guide.
                                 </div>
                             </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkPreferPortraitProgramImages" name="PreferPortraitProgramImages" />
+                                    <span>Prefer portrait program images</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    When the guide gives a program a wide Gracenote image, use the portrait poster of the same image if Gracenote has one, so it is not cropped in poster rows.
+                                </div>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkIncludeProgramImages" name="IncludeProgramImages" />
+                                    <span>Include program images in the guide</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Jellyfin downloads the image of every program in the next two days during Refresh Guide
+                                    and keeps a separate copy per program in its <code>metadata/livetv</code> folder. Those
+                                    copies are only removed when Refresh Guide runs to the end, so the folder can grow by
+                                    gigabytes a day. Turn this off to leave program images out of the guide. Channel logos
+                                    stay. Images Jellyfin has already saved are only removed by a Refresh Guide that completes.
+                                </div>
+                            </div>
                             <div class="inputContainer">
                                 <label class="inputLabel inputLabelUnfocused" for="selLiveTvOutputFormat">Stream Format</label>
                                 <select is="emby-select" id="selLiveTvOutputFormat" name="LiveTvOutputFormat">
@@ -1089,6 +1268,44 @@
                                     Every channel gets a new number, so refresh the guide after changing this.
                                 </div>
                             </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLiveTvCategoryAsTag" name="LiveTvCategoryAsTag" />
+                                    <span>Tag channels with their category</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Puts the category name (with Dispatcharr: the channel group) on each channel as a
+                                    tag, so a user can be limited to one category with Jellyfin's allowed tags.
+                                    Native tuner only.
+                                    <br />
+                                    Jellyfin then replaces each channel's tags on every guide refresh, so tags you set
+                                    by hand on a channel are lost. A channel with tags in Channel Overrides keeps
+                                    exactly those tags and gets no category tag. Refresh the guide after changing this.
+                                    <br />
+                                    Turning this off again does not remove the category tags: Jellyfin keeps a channel's
+                                    tags when the tuner sends none. Remove them by hand, or give the channels override
+                                    tags, before relying on allowed tags again.
+                                </div>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLiveTvTreatAsLocal" name="LiveTvTreatAsLocal" />
+                                    <span>Treat live channels as a local source</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    For users with "Force transcoding of remote media sources" on. Jellyfin counts live
+                                    channels as remote, so with that option it re-encodes their audio and video even when
+                                    the client could play them. Turn this on to let Jellyfin copy them again, while the
+                                    option still applies to movies and series. Native tuner only. Channels with
+                                    Dispatcharr stream stats still have their audio re-encoded; only their video can be
+                                    copied.
+                                    <br />
+                                    Jellyfin then holds live channels to each client's maximum bitrate, which it skips
+                                    for remote sources. A client with a low limit, such as one watching away from home,
+                                    gets the whole stream transcoded, video included. This applies to every user, not
+                                    only those with the option on.
+                                </div>
+                            </div>
                         </div>
                         <div class="verticalSection">
                             <h3 class="sectionTitle">Title Cleaning</h3>
@@ -1121,13 +1338,15 @@
                                 <textarea is="emby-textarea" id="txtChannelOverrides" rows="6"
                                     placeholder="123=BBC One&#10;456=CNN|2&#10;789=Sky News|5|http://logo.png&#10;321=Fox|7|/media/logos/fox.png&#10;101=|10|" style="width: 100%; font-family: monospace;"></textarea>
                                 <div class="fieldDescription">
-                                    Override channel name, number, or logo. Format: StreamId=Name|Number|Logo<br/>
+                                    Override channel name, number, logo or tags. Format: StreamId=Name|Number|Logo|Tags<br/>
                                     Examples:<br/>
                                     <code>123=BBC One</code> - Just rename<br/>
                                     <code>456=CNN|2</code> - Rename and set channel number<br/>
                                     <code>789=Sky News|5|http://logo.png</code> - All fields (remote logo URL)<br/>
                                     <code>321=Fox|7|/media/logos/fox.png</code> - Local logo file<br/>
                                     <code>101=|10|</code> - Just channel number (keep original name)<br/>
+                                    <code>300=|||adult</code> - Just tags, comma-separated. These replace the category tag
+                                    when "Tag channels with their category" is on<br/>
                                     The logo can be an http(s) URL or a local file path. A local path must be readable by the
                                     Jellyfin server itself - for Docker installs, bind-mount the logo folder into the container.
                                 </div>

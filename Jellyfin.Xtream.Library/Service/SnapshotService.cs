@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Service.Models;
 using MediaBrowser.Controller;
@@ -124,12 +125,54 @@ public class SnapshotService : IDisposable
             string.Join(",", provider.ExcludedSeriesIds?.OrderBy(id => id) ?? Enumerable.Empty<int>()),
             enableMetadataLookup.ToString(CultureInfo.InvariantCulture),
             provider.TmdbFolderIdOverrides ?? string.Empty,
-            provider.TvdbFolderIdOverrides ?? string.Empty);
+            provider.TvdbFolderIdOverrides ?? string.Empty,
+            // Same-title movies without an id used to be dropped after the first. They are kept
+            // as alternatives now, which only a full sync can write for streams a snapshot
+            // already lists as done.
+            "movie-name-alternatives-v1",
+            // 3D and side-by-side tags leave the title and become the version label (GitHub #186),
+            // which changes folder and file names. An incremental run would skip those streams as
+            // unchanged while cleanup removes their old files, so the first run is a full one.
+            "stereo-version-tags-v1");
+
+        // Language labels are part of every movie file name, so a changed rule renames files. Only
+        // added when set, so turning the plugin up to a version that has them forces no full sync.
+        // Labels only apply with grouping on, so toggling grouping with labels set renames files too.
+        if (provider.GroupMoviesByTmdbId
+            && (!string.IsNullOrWhiteSpace(provider.VersionLanguageRules) || !string.IsNullOrWhiteSpace(provider.VersionLanguageDefault)))
+        {
+            data = string.Join(
+                "|",
+                data,
+                "version-language-v1",
+                provider.VersionLanguageRules?.Replace("\r", string.Empty, StringComparison.Ordinal).Trim() ?? string.Empty,
+                provider.VersionLanguageDefault?.Trim() ?? string.Empty);
+
+            // Keeping one stream per label drops files of streams an incremental run would skip
+            // as unchanged, so turning it on or off has to reach every stream once.
+            if (provider.OneStreamPerVersionLabel)
+            {
+                data = string.Join("|", data, "one-stream-per-label-v1");
+            }
+        }
 
         return ComputeMd5(data);
     }
 
 #pragma warning restore CA5351
+
+    /// <summary>
+    /// A hash of the provider login, compared between syncs to notice a changed username or
+    /// password. SHA-256, since unlike the other fingerprints it is derived from a password.
+    /// </summary>
+    /// <param name="provider">The provider configuration.</param>
+    /// <returns>The hash as a hex string.</returns>
+    public static string CalculateLoginFingerprint(ProviderConfig provider)
+    {
+        var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(connection.UserName + "\n" + connection.Password));
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
 
     /// <summary>
     /// Loads the most recent valid snapshot for the given provider.

@@ -6,7 +6,7 @@
 
 ## bodny fork — Direct HLS Catch-up, Chase-Play OSD, On-Demand Trickplay & Archive VOD
 
-This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.com/bodny/Jellyfin-Xtream-Library)) maintained directly on `main`, built on top of [cvb941/Jellyfin-Xtream-Library](https://github.com/cvb941/Jellyfin-Xtream-Library) (DASH beta for Jellyfin 12) and upstream [firestaerter3/Jellyfin-Xtream-Library](https://github.com/firestaerter3/Jellyfin-Xtream-Library). Licensed under GPL-3.0-or-later and targeting **Jellyfin 12 / .NET 10**.
+This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.com/bodny/Jellyfin-Xtream-Library)) maintained directly on `main`, based on upstream [firestaerter3/Jellyfin-Xtream-Library](https://github.com/firestaerter3/Jellyfin-Xtream-Library) (**v2.0.44.0**) and incorporating Magio DASH support from [cvb941/Jellyfin-Xtream-Library](https://github.com/cvb941/Jellyfin-Xtream-Library). Licensed under GPL-3.0-or-later and targeting **Jellyfin 12 / .NET 10**.
 
 ### Additions & improvements over cvb941/Jellyfin-Xtream-Library
 - **Direct HLS playback without FFmpeg (`ChasePlayController`):** Finished catch-up programmes, in-progress start-over (`EVENT` HLS), and Xtream VOD HLS (`/movie/...m3u8`) movies stream directly via Jellyfin without spawning FFmpeg remuxing. Both MediaSource metadata parsing and proxied master playlists select the highest `(height, bandwidth)` video variant while preserving all audio and subtitle tracks.
@@ -86,12 +86,14 @@ A Jellyfin plugin that syncs Xtream VOD, Series, and Live TV content to native J
 - **Manual ID Overrides**: Force specific TMDb/TVDb IDs for content that doesn't match
 - **Language Tag Stripping**: Removes tags like `| EN |`, `[DE]`, `(EN SPOKEN)` for better matching
 - **Folder Name Formatting**: Creates folders like `Movie Name (2023) [tmdbid-12345]` for reliable matching
+- **Genre Names**: Optionally writes provider genres under one name per genre (TMDb's names in English or Dutch), or leaves them to Jellyfin when a TMDb id is known
 
 ### Content Organization
 - **Single Folder Mode**: All movies/series sync to root Movies/Series folder
 - **Multiple Folder Mode**: Organize content into subfolders by category (e.g., `Movies/Kids`, `Series/Documentaries`)
 - **Visual Folder UI**: Create folders and assign categories with checkboxes instead of typing IDs
 - **Multi-Folder Categories**: Same category can sync to multiple folders
+- **Movie Versions**: Copies of a film that share a provider TMDB id go into one folder and show as versions of one film, optionally labelled by language (`DE`, `EN`, `EN HEVC 4K`)
 
 ### Artwork & Media Info
 - **Provider Artwork Download**: Downloads posters/fanart from your provider for unmatched content
@@ -184,6 +186,61 @@ To organize content into subfolders:
 4. Repeat for additional folders
 5. Categories not assigned to any folder sync to the root
 
+### Movie Versions and Language Labels (Optional)
+
+With **Group movies with the same TMDB id into one folder** on (Movies tab), copies of a film your
+provider reports under the same TMDB id are written to one folder, and Jellyfin shows them as versions
+of a single film.
+
+Providers often carry a film once per language, so the versions need a label that tells them apart.
+**Language labels for versions** takes one rule per line as `regex=LABEL`. Each rule is matched against
+the names of the categories a stream is in (the stream name is only read when no category is known).
+When a stream sits in categories of several languages, the first rule in the list that matches wins.
+**Language label when no rule matches** covers everything else. For a provider whose German categories start with `DE -`, the rule `^DE\b=DE`
+with the default `EN` gives files like:
+
+```
+Movies/Joker (2019) [tmdbid-475557]/
+├── Joker (2019) [tmdbid-475557] - DE.strm
+├── Joker (2019) [tmdbid-475557] - DE 4K.strm
+└── Joker (2019) [tmdbid-475557] - EN.strm
+```
+
+Jellyfin plays the version whose label sorts first alphabetically by default (`DE` before `DE 4K` before
+`EN`). Resolutions are written as words (2160p → 4K, 1080p → FHD, 720p → HD) because Jellyfin would
+otherwise prefer a version with a number like 1080p in its name. Each version keeps its own label; only a
+second stream with the same label gets its stream id appended (`… - EN - 123456.strm`). Leave both the
+rules and the default label empty to keep the previous file names; a default on its own still labels
+every stream.
+
+> **Turning labels on renames every movie file of the provider**, films with a single version included.
+> Turning them off, turning grouping off while they are set, or changing a rule renames the files it
+> affects. The change forces a full sync. Jellyfin sees a renamed file as a new item, so watched status,
+> favourites and resume points of those movies are lost.
+
+Each stream's previous file is removed as its renamed one is written, also with orphan cleanup off. Only
+files whose URL names that stream are removed, and only while labels apply or files from before may still
+carry them; with grouping on and no labels, a sync deletes nothing outside orphan cleanup.
+
+**Dispatcharr:** proxy URLs do not name the stream, so the previous files cannot be attributed. After
+turning labels on, every grouped film shows twice (the old unlabelled file and the new labelled one) until
+a full sync runs with orphan cleanup on and stays under its safety threshold.
+
+A stream that only gains or loses a category keeps its label on incremental syncs, because the change
+detection looks at the stream itself; the next full sync picks the new label up.
+
+Rules that are not valid regexes, or that have no pattern or no label, are skipped and logged as a warning
+on every sync. A rule that takes longer than a second on a category name counts as no match and is logged
+once per sync.
+
+**Keep one stream per version label** drops that second stream instead. When two streams of a film get
+the same label, only the one with the lowest stream id is written, and a `… - EN - 123456.strm` an
+earlier sync wrote is removed, also with orphan cleanup off. If the kept stream leaves the provider, or
+a stream with a lower id arrives, the label's file is rewritten for that stream in place, so Jellyfin
+keeps the same item. The version picker stays at one entry per label; the price is that no spare stream
+is left when the kept one stops working while the provider still lists it. It needs a language label,
+has no effect with Dispatcharr mode on, and turning it on or off forces a full sync.
+
 ### Metadata Matching (Optional)
 
 For automatic TMDb/TVDb ID lookup:
@@ -193,6 +250,83 @@ For automatic TMDb/TVDb ID lookup:
 3. For content that doesn't match, add manual overrides:
    - Movies: `The Matrix (1999)=603`
    - Series: `Breaking Bad (2008)=81189`
+
+### Genre Names (Optional)
+
+Providers often send genres in a mix of languages, so one genre appears several times in Jellyfin
+(Comedy, Komödie, Comédie). Three settings under **Metadata** deal with that. All are off by default,
+and with all three off the NFO files are written exactly as before.
+
+- **Genre names**: pick a language (English or Dutch). Every genre the built-in table knows, in any of
+  the languages it lists, is written under the name TMDb uses for it in that language. That is also
+  what Jellyfin fetches from TMDb for a library set to that language, so both sources agree. Matching
+  ignores case, accents, spaces and punctuation. Genres the table does not know are kept as sent.
+  Several genres in one field, separated by a slash (`Comedy / Drama`), are treated as separate
+  genres, because Jellyfin splits them on the slash as well.
+- **Custom genre mappings**: one `name=genre` per line, for typos and names the table lacks. They are
+  checked first and also work without a language. `Dramedy=Comedy, Drama` writes two genres
+  (a slash works like the comma); `Unwanted=` drops the genre. A name with a slash, such as
+  `Comedy / Drama=Dramedy`, applies when the provider sends exactly those genres, in that order, as
+  one field; in any other case each genre between the slashes is mapped on its own.
+  A target is not mapped again, except that a genre the table knows is
+  written the way that genre is written: under the table's name for the chosen language, or under
+  that name's own mapping if it has one. To keep a name the table would replace,
+  map it to itself and nothing else (`Comedy=Comedy`); to write another name instead of the table's,
+  map the table's name (`Komedie=Comedy`). Mapping a name to another name does not keep it: with
+  Dutch, `Mockumentary=Comedy` still writes Komedie when `Comedy=Cabaret` is there too.
+- **Let Jellyfin supply genres when a TMDb id is known**: writes no genres into the NFO of a movie or
+  series that has a TMDb id. Jellyfin only fills fields the NFO leaves empty, so this is the only way
+  its metadata providers can set the genres. Items without a TMDb id keep the provider's genres, with
+  the two settings above applied.
+
+The sync writes a series NFO only when it creates the series. It writes a movie NFO when it creates
+the movie, and again when it adds a STRM file to a movie that already exists, such as a new version
+(unless the provider's details for it cannot be fetched). That write replaces the movie's NFO, so
+these settings then apply to that movie too, without a dry run. All other existing items get them
+only through **Rewrite Genres** in the same section. It applies the saved settings to the movie and
+series NFOs this plugin wrote earlier and changes only their genre lines, and gives the same movies and
+series in Jellyfin the same genres. That needs no metadata refresh, so the rest of the item, such as
+the role names in the cast list, stays as it is. The NFO keeps its date, so no scan reads it again.
+A file from which Jellyfin already reads the wanted genres is left as it is, also when they are in
+another order or share one line (`Comedy / Drama`). Files that do not look
+exactly like this plugin's own, or cannot be read, are skipped and counted, and so are folders with
+two NFOs whose names differ only in case. It cannot tell the plugin's file from a hand edit that
+kept its exact layout, so start with a dry run. Each file is replaced through a temporary file, and
+only if it still holds what was read just before, so a failure never leaves a half-written NFO. A
+file is only written when the same settings would leave the new genres as they are, so a second run
+changes nothing; mappings that would keep changing a file are reported instead. Folders that are
+missing or cannot be read are reported too, and folder links are not followed. It defaults to a dry
+run, can stop after a given number of changed movies and series, and refuses to run during a sync or a
+library scan. There is no undo, so back up Jellyfin's database and the library folder first.
+
+What happens to an item in Jellyfin:
+
+- **Locked, or its Genres field locked**: the item and its NFO are both left as they are. Unlock it
+  and run again to include it.
+- **An image Jellyfin has not stored yet** (it still has the image's web address, for the item or for
+  another version of the movie): the item and its NFO are both left as they are and counted. Saving
+  such an item makes Jellyfin change more than the genres. Run again after Jellyfin has stored the
+  image, which it tries at the next save of the item, for example when you edit it.
+- **Genres that differ from its NFO**: left as they are and listed, because you may have edited them.
+  The plugin cannot tell an edit from an old value; change them in Jellyfin if you want the NFO's.
+- **A movie with several versions**: each version is saved on its own, and only its genres change. A
+  version that is locked, has other genres, or has an NFO that is newer or whose date cannot be read is left; it gets the movie's genres when Jellyfin next
+  saves the movie.
+- **An NFO that is newer than the item**: left to the next library scan, which reads that NFO anyway.
+- **Not in Jellyfin yet, or an NFO Jellyfin does not read** (its name differs from the STRM file's):
+  counted; only the NFO changes.
+- **The TMDb option is on and the item has a TMDb id**: the item keeps its genres until TMDb supplies
+  new ones, when you refresh it with "Replace all metadata" or at the library's automatic refresh.
+- **Your mappings drop all its genres**: the item ends up without genres.
+- **Nothing had to change**: counted apart as "no change needed", so these are not mixed with the items
+  that were left out of a change. The reason is the item's state: it already has the genres, or its NFO
+  was already right and the item is locked, has an image Jellyfin has not stored yet, is not in Jellyfin
+  yet, or does not read that NFO.
+
+If an item cannot be saved, its NFO is left alone too, the page reports an error, and the next run
+tries it again. A run that was cut short is finished by the next one. On a large library a run can
+take several minutes; when the page or a reverse proxy closes the connection, it stops between two
+files. If that keeps happening before it is done, open Jellyfin without the reverse proxy. An edit made in Jellyfin at the very moment the same item is being saved can be lost.
 
 ### Live TV Setup
 
@@ -204,6 +338,8 @@ For automatic TMDb/TVDb ID lookup:
 5. Enable **EPG** for programme guide data (fetches XMLTV automatically)
 6. Optionally enable **Catchup** for timeshift replay support
 7. Click **Save**
+
+**Program images and disk space.** During **Refresh Guide** Jellyfin downloads the image of every program in the next two days and keeps a separate copy per program under `metadata/livetv`, even when many programs share one image. It removes them only when Refresh Guide runs to the end. If that task keeps getting cancelled or hits its time limit (for example because the library scan or a sync runs at the same time), the folder only grows. Schedule Refresh Guide away from other heavy nightly tasks, or turn off **Include program images in the guide** to leave program images out of `Epg.xml` (channel logos stay).
 
 Once enabled, go to **Dashboard → Live TV** in Jellyfin — the Xtream Library tuner and guide data will appear automatically. Channels are grouped by their Xtream category in the guide. To trim a large channel list down, set the Live channel mode to **Custom** and select only the categories you want — by default every channel the provider exposes is included.
 
@@ -268,6 +404,7 @@ Once enabled, go to **Dashboard → Live TV** in Jellyfin — the Xtream Library
 | `/XtreamLibrary/CleanMovies` | POST | Delete all Movies library content |
 | `/XtreamLibrary/CleanSeries` | POST | Delete all Series library content |
 | `/XtreamLibrary/ClearMetadataCache` | POST | Clear metadata lookup cache |
+| `/XtreamLibrary/RewriteGenres` | POST | Apply the genre settings to existing NFOs and their items in Jellyfin (`?dryRun=true&limit=0&scope=All`) |
 | `/XtreamLibrary/LiveTv/RefreshCache` | POST | Refresh Live TV M3U/EPG cache |
 | `/XtreamLibrary/LiveTv.m3u` | GET | M3U playlist (no auth; only with Publish Playlists on) |
 | `/XtreamLibrary/Epg.xml` | GET | XMLTV EPG data (no auth) |

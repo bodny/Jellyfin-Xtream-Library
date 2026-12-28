@@ -345,8 +345,8 @@ public partial class StrmSyncService
 
         // Warn if any two enabled providers share the same LibraryPath
         var duplicatePaths = config.Providers
-            .Where(p => p.IsEnabled && !string.IsNullOrEmpty(p.LibraryPath))
-            .GroupBy(p => p.LibraryPath, StringComparer.OrdinalIgnoreCase)
+            .Where(p => p.IsEnabled && !string.IsNullOrEmpty(p.EffectiveLibraryPath))
+            .GroupBy(p => p.EffectiveLibraryPath, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() > 1)
             .Select(g => g.Key)
             .ToList();
@@ -595,10 +595,18 @@ public partial class StrmSyncService
         ContentSnapshot? hintSnapshot = null;
         bool isIncrementalSync = false;
 
-        if (provider.EnableIncrementalSync || provider.GroupMoviesByTmdbId)
+        // Also loaded when only orphan cleanup is on: it is how a category the provider did not
+        // list this run keeps its items (GitHub #171). That use alone changes nothing else here.
+        ContentSnapshot? categorySnapshot = null;
+        if (UsesSnapshot(provider))
         {
             CurrentProgress.Phase = "Loading snapshot";
             var loadedSnapshot = await _snapshotService.LoadLatestSnapshotAsync(providerKey, cancellationToken).ConfigureAwait(false);
+            categorySnapshot = loadedSnapshot;
+            if (!provider.EnableIncrementalSync && !provider.GroupMoviesByTmdbId)
+            {
+                loadedSnapshot = null;
+            }
 
             // Keep raw snapshot as hint for smart-skip optimization (even during full sync). It is
             // also the grouping map, which is why it is loaded even with incremental sync off: a
@@ -613,6 +621,14 @@ public partial class StrmSyncService
                 if (!string.Equals(previousSnapshot.ProviderUrl, provider.BaseUrl, StringComparison.Ordinal))
                 {
                     _logger.LogInformation("Provider URL changed ({Old} -> {New}), forcing full sync", previousSnapshot.ProviderUrl, provider.BaseUrl);
+                    previousSnapshot = null;
+                }
+
+                // Force full sync if the login changed: every STRM URL carries it, and an incremental
+                // run would leave the unchanged items pointing at the old one.
+                if (previousSnapshot != null && LoginChanged(provider, previousSnapshot))
+                {
+                    _logger.LogInformation("Provider login changed, forcing full sync so every STRM file gets the new one");
                     previousSnapshot = null;
                 }
 
@@ -686,6 +702,28 @@ public partial class StrmSyncService
 
         var syncedFiles = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
+        // Movie files the movie sync removed because a label change renamed them. They are gone
+        // before orphan cleanup runs, so they must not count as orphans there.
+        var supersededFiles = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        // Which stream holds each movie folder's primary STRM and which sit next to it under
+        // "<name> - <stream id>.strm". Filled by the movie sync, settled once the last category
+        // batch is in, and consulted again after orphan cleanup for promotions.
+        var movieOwners = CreateOwnerResolver(provider);
+        var roleLedger = new MovieRoleLedger(
+            path => movieOwners.OwnerOf(ReadStrmUrl(path)),
+            (folder, plainFileName, streamId) => AlternativePath(folder, plainFileName, streamId, movieOwners),
+            (path, ex) => _logger.LogWarning(ex, "Could not rewrite movie STRM {Path}; it keeps its old URL until a later sync retries", path));
+
+        // Movie files orphan cleanup deleted this run, with the stream each one's URL named before
+        // it went. Stays empty when cleanup is off or blocked, which is what keeps promotion from
+        // running then.
+        var deletedMovieFiles = new Dictionary<string, int?>(StringComparer.OrdinalIgnoreCase);
+
+        // Categories the provider did not answer for this run, and what was kept because of them
+        // (GitHub #171).
+        var unread = new UnreadCategories { PreviousSnapshot = categorySnapshot };
+
         // Sync Movies and Series - run concurrently when parallelism > 1,
         // sequentially when parallelism <= 1 to respect strict rate limits
         bool runConcurrently = provider.SyncParallelism > 1;
@@ -710,6 +748,9 @@ public partial class StrmSyncService
                             allCollectedMovies,
                             movieIdentities,
                             hintSnapshot,
+                            roleLedger,
+                            unread,
+                            supersededFiles,
                             cancellationToken).ConfigureAwait(false);
                     },
                     cancellationToken));
@@ -732,6 +773,7 @@ public partial class StrmSyncService
                             allCollectedSeries,
                             allSeriesInfoDict,
                             seriesIdentities,
+                            unread,
                             cancellationToken).ConfigureAwait(false);
                     },
                     cancellationToken));
@@ -755,6 +797,9 @@ public partial class StrmSyncService
                     allCollectedMovies,
                     movieIdentities,
                     hintSnapshot,
+                    roleLedger,
+                    unread,
+                    supersededFiles,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -772,6 +817,7 @@ public partial class StrmSyncService
                     allCollectedSeries,
                     allSeriesInfoDict,
                     seriesIdentities,
+                    unread,
                     cancellationToken).ConfigureAwait(false);
             }
         }
@@ -786,7 +832,54 @@ public partial class StrmSyncService
         {
             CurrentProgress.Phase = "Cleaning up orphans";
             CurrentProgress.CurrentItem = string.Empty;
-            var orphanedFiles = existingStrmFiles.Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase).ToList();
+
+            // A movie or episode file whose URL points at another configured provider on this path is
+            // that provider's to clean up: this provider's catalogue says nothing about its stream, so
+            // it is not an orphan here. Otherwise two providers on one path delete and recreate each
+            // other's files on every sync, or, with a large share, the threshold blocks every cleanup
+            // (episodes, GitHub #209). A file from a server no provider uses any more is still an orphan.
+            var siblingOwners = SharingProviders(Plugin.Instance.Configuration.Providers, provider)
+                .Where(other => !ReferenceEquals(other, provider))
+                .Select(other =>
+                {
+                    var otherConnection = new ConnectionInfo(other.BaseUrl, other.Username, other.Password);
+                    return new StrmOwnerResolver(otherConnection.BaseUrl, true, null, otherConnection.UserName);
+                })
+                .ToList();
+            bool BelongsToSiblingProvider(string file)
+            {
+                if (siblingOwners.Count == 0)
+                {
+                    return false;
+                }
+
+                if (file.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? movieUrl = ReadStrmUrl(file);
+                    return movieOwners.OwnerOf(movieUrl) == StrmOwnerResolver.OtherProvider
+                        && siblingOwners.Any(sibling => sibling.OwnerOf(movieUrl) is int owner && owner >= 0);
+                }
+
+                if (file.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? episodeUrl = ReadStrmUrl(file);
+                    // A sibling saved without an account does not sync, so it claims nothing:
+                    // its host alone would keep every stale file on that host forever (CodeRabbit).
+                    return !movieOwners.WroteEpisodeUrl(episodeUrl)
+                        && siblingOwners.Any(sibling => !string.IsNullOrEmpty(sibling.Username) && sibling.WroteEpisodeUrl(episodeUrl));
+                }
+
+                return false;
+            }
+
+            // Files the movie sync already removed are not orphans; counted as such, a label change
+            // made the whole library look gone. They stay in the count the threshold measures
+            // against, which is the library as it was before this run.
+            var orphanedFiles = existingStrmFiles
+                .Except(supersededFiles.Keys, StringComparer.OrdinalIgnoreCase)
+                .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
+                .Where(f => !BelongsToSiblingProvider(f))
+                .ToList();
 
             // Protection: Check if deletion would exceed safety threshold (provider glitch protection)
             double safetyThreshold = provider.OrphanSafetyThreshold;
@@ -947,13 +1040,18 @@ public partial class StrmSyncService
                 try
                 {
                     CurrentProgress.IncrementItemsProcessed();
+
+                    // Read before the file goes: a promotion needs to know which stream held it.
+                    bool movieOrphan = orphan.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase);
+                    int? orphanOwner = movieOrphan ? movieOwners.OwnerOf(ReadStrmUrl(orphan)) : null;
                     File.Delete(orphan);
                     result.FilesDeleted++;
 
                     // Track movie vs episode deletions separately
-                    if (orphan.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase))
+                    if (movieOrphan)
                     {
                         result.MoviesDeleted++;
+                        deletedMovieFiles[orphan] = orphanOwner;
                     }
                     else if (orphan.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))
                     {
@@ -990,13 +1088,31 @@ public partial class StrmSyncService
             }
         }
 
+        // A primary that orphan cleanup deleted this run, because its stream left the provider,
+        // is replaced by the alternative waiting on it. Only a path cleanup actually deleted counts:
+        // with cleanup off, or blocked by the safety threshold, the list is empty and the stale
+        // primary stays where it is, and an owner that is still listed never loses its file.
+        if (provider.SyncMovies && deletedMovieFiles.Count > 0 && !cancellationToken.IsCancellationRequested)
+        {
+            foreach (var promotion in roleLedger.Promote(deletedMovieFiles, syncedFiles, claimedPaths))
+            {
+                _logger.LogInformation(
+                    "Primary STRM of {Folder} is gone, stream {StreamId} is the primary now: {Previous} renamed to {Primary}",
+                    Path.GetFileName(Path.GetDirectoryName(promotion.PrimaryPath)),
+                    promotion.StreamId,
+                    Path.GetFileName(promotion.PreviousPath),
+                    Path.GetFileName(promotion.PrimaryPath));
+                ReassignGroupOwner(promotion.StreamId, allCollectedMovies, movieIdentities, hintSnapshot);
+            }
+        }
+
         // Save snapshot for next incremental sync. Grouping needs it too: the snapshot is what
         // records which folder each stream went to and whether the provider confirmed its id, and
         // the regroup action has nothing to work from without it (GitHub #88).
-        if ((provider.EnableIncrementalSync || provider.GroupMoviesByTmdbId) && !cancellationToken.IsCancellationRequested)
+        if (UsesSnapshot(provider) && !cancellationToken.IsCancellationRequested)
         {
             CurrentProgress.Phase = "Saving snapshot";
-            await SaveSnapshotAsync(provider, providerKey, allCollectedMovies, allCollectedSeries, allSeriesInfoDict, movieIdentities, seriesIdentities, hintSnapshot, result.FailedItems, cancellationToken).ConfigureAwait(false);
+            await SaveSnapshotAsync(provider, providerKey, allCollectedMovies, allCollectedSeries, allSeriesInfoDict, movieIdentities, seriesIdentities, hintSnapshot ?? categorySnapshot, unread, result.FailedItems, isIncrementalSync, cancellationToken).ConfigureAwait(false);
         }
 
         result.WasIncrementalSync = isIncrementalSync;
@@ -1038,6 +1154,7 @@ public partial class StrmSyncService
         globalResult.MoviesDeleted += providerResult.MoviesDeleted;
         globalResult.MoviesUnmatched += providerResult.MoviesUnmatched;
         globalResult.MovieNameCollisions += providerResult.MovieNameCollisions;
+        globalResult.MovieVersionsDropped += providerResult.MovieVersionsDropped;
         globalResult.MoviesDeferredForGrouping += providerResult.MoviesDeferredForGrouping;
         globalResult.SeriesCreated += providerResult.SeriesCreated;
         globalResult.SeriesSkipped += providerResult.SeriesSkipped;
@@ -1053,6 +1170,8 @@ public partial class StrmSyncService
         globalResult.FilesDeleted += providerResult.FilesDeleted;
         globalResult.MovieOrphansSkipped += providerResult.MovieOrphansSkipped;
         globalResult.OrphansRelocated += providerResult.OrphansRelocated;
+        globalResult.MoviesKeptForUnreadCategories += providerResult.MoviesKeptForUnreadCategories;
+        globalResult.SeriesKeptForUnreadCategories += providerResult.SeriesKeptForUnreadCategories;
         globalResult.MovieOrphansExamined += providerResult.MovieOrphansExamined;
         globalResult.EpisodeOrphansSkipped += providerResult.EpisodeOrphansSkipped;
         globalResult.EpisodeOrphansExamined += providerResult.EpisodeOrphansExamined;
@@ -1174,17 +1293,58 @@ public partial class StrmSyncService
         ConcurrentBag<StreamInfo> allCollectedMovies,
         ConcurrentDictionary<int, ItemIdentity> movieIdentities,
         ContentSnapshot? groupingHint,
+        MovieRoleLedger roleLedger,
+        UnreadCategories unread,
+        ConcurrentDictionary<string, byte> supersededFiles,
         CancellationToken cancellationToken)
     {
         var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
         var globalConfig = Plugin.Instance.Configuration;
+
+        // Stream ids repeat across providers, so on a library path that several providers write
+        // to, a file only counts as ours when its URL also points at our server.
+        var owners = CreateOwnerResolver(provider);
         var categories = await _client.GetVodCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
         var processedStreamIds = new ConcurrentDictionary<int, bool>();
+
+        // Language labels for movie versions come from the names of the categories a stream sits
+        // in. A provider can list a category id twice; the first name wins.
+        var categoryNameById = new Dictionary<int, string>();
+        foreach (var category in categories)
+        {
+            categoryNameById.TryAdd(category.CategoryId, category.CategoryName);
+        }
+
+        // A rule that labels nothing says why in the log, once per sync: skipped when parsed, or
+        // timed out on a category name. Only with grouping on, where the rules are used at all.
+        var languageRules = VersionLanguageLabeler.ParseRules(
+            provider.VersionLanguageRules,
+            provider.GroupMoviesByTmdbId
+                ? (line, reason) => _logger.LogWarning("Language label rule \"{Rule}\" skipped: {Reason}", line, reason)
+                : null);
+        var timedOutLanguageRules = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        void OnLanguageRuleTimeout(Regex pattern)
+        {
+            if (timedOutLanguageRules.TryAdd(pattern.ToString(), 0))
+            {
+                _logger.LogWarning(
+                    "Language label rule \"{Pattern}\" took longer than {Timeout} s on a category name and counted as no match; further timeouts of this rule are not logged this sync",
+                    pattern.ToString(),
+                    pattern.MatchTimeout.TotalSeconds);
+            }
+        }
 
         // GitHub #88. Folder each groupable TMDB id lives in. Seeded from the snapshot so the
         // choice made on an earlier run keeps holding, then extended with ids first seen this run.
         // Only new movies consult it: nothing already on disk is moved by a sync.
         bool groupByTmdb = provider.GroupMoviesByTmdbId;
+
+        // A stream's files under an earlier name are removed when its current one is written only
+        // while labels may have renamed them: labels apply now, or the files may still carry labels
+        // from before they were turned off or grouping was. Otherwise a sync deletes nothing outside
+        // orphan cleanup, which is what a user with cleanup off relies on (firestaerter3 on #201).
+        bool removeSupersededFiles = VersionLanguageLabeler.LabelsApply(groupByTmdb, languageRules, provider.VersionLanguageDefault)
+            || unread.PreviousSnapshot?.MovieLanguageLabelsWritten == true;
 
         // Grouping keys on the id the provider returns in get_vod_info, so that call has to happen
         // even when the name-based metadata lookup is off. Without this, turning grouping on with
@@ -1297,7 +1457,13 @@ public partial class StrmSyncService
         int moviesUpdated = 0;
         int moviesSkipped = 0;
         int nameCollisions = 0;
+        int movieVersionsDropped = 0;
+
+        // Folders where a stream was dropped for its label, whose earlier files there are removed
+        // once the catalogue is known to be complete (see the settle step).
+        var droppedForLabel = new ConcurrentBag<(string MovieFolder, int StreamId, string LabelPath)>();
         int errors = 0;
+        int categoryFetchFailures = 0;
         int unmatchedCount = 0;
         int groupingDeferred = 0;
         var failedItems = new ConcurrentBag<FailedItem>();
@@ -1314,6 +1480,7 @@ public partial class StrmSyncService
         var parallelism = Math.Max(1, provider.SyncParallelism);
         var enableMetadataLookup = globalConfig.EnableMetadataLookup;
         var enableProactiveMediaInfo = provider.EnableProactiveMediaInfo;
+        var genreNormalizer = GenreNormalizer.FromConfiguration(globalConfig);
         var enableDispatcharrMode = provider.EnableDispatcharrMode && !string.IsNullOrEmpty(provider.DispatcharrApiUser);
         if (enableDispatcharrMode)
         {
@@ -1326,6 +1493,7 @@ public partial class StrmSyncService
 
         // Pre-scan existing movie folders for faster skip detection
         var existingMovieFolders = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        var streamFolders = new Dictionary<string, Dictionary<int, List<string>>>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(moviesPath))
         {
             _logger.LogInformation("Pre-scanning existing movie folders...");
@@ -1336,9 +1504,8 @@ public partial class StrmSyncService
             foreach (var folder in Directory.GetDirectories(moviesPath))
             {
                 var folderName = Path.GetFileName(folder);
-                // Extract base name (remove [tmdbid-X] suffix if present)
-                var bracketIndex = folderName.LastIndexOf(" [", StringComparison.Ordinal);
-                var baseKey = bracketIndex > 0 ? folderName[..bracketIndex] : folderName;
+                // Extract base name (without the [tmdbid-X] tag, if present)
+                var baseKey = FolderIdentity.StripIdTag(folderName);
                 rootFolders.TryAdd(baseKey, folderName);
             }
 
@@ -1357,8 +1524,7 @@ public partial class StrmSyncService
                         foreach (var folder in Directory.GetDirectories(subPath))
                         {
                             var folderName = Path.GetFileName(folder);
-                            var bracketIndex = folderName.LastIndexOf(" [", StringComparison.Ordinal);
-                            var baseKey = bracketIndex > 0 ? folderName[..bracketIndex] : folderName;
+                            var baseKey = FolderIdentity.StripIdTag(folderName);
                             subFolders.TryAdd(baseKey, folderName);
                         }
 
@@ -1369,34 +1535,43 @@ public partial class StrmSyncService
 
             var totalFolders = existingMovieFolders.Values.Sum(d => d.Count);
             _logger.LogInformation("Found {Count} existing movie folders", totalFolders);
+
+            // Where each stream's file is, for the streams the last sync recorded. Only with a
+            // snapshot, because a stream is held to its folder only while its title is unchanged,
+            // and only the snapshot says what the title was.
+            if (groupingHint != null)
+            {
+                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+                foreach (var targetFolder in existingMovieFolders.Keys)
+                {
+                    string basePath = string.IsNullOrEmpty(targetFolder) ? moviesPath : Path.Combine(moviesPath, targetFolder);
+                    streamFolders[targetFolder] = MovieFolderIndex.Build(basePath, owners);
+                }
+
+                _logger.LogInformation(
+                    "Indexed the movie STRM files of {Count} streams in {Ms} ms",
+                    streamFolders.Values.Sum(d => d.Count),
+                    stopwatch.ElapsedMilliseconds);
+            }
         }
 
         // Build the per-provider VOD exclusion set once; read-only inside the parallel fetch.
         var excludedVodSet = ContentExclusionFilter.BuildSet(provider.ExcludedVodStreamIds);
 
-        // Process categories in batches to reduce memory usage
-        for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
+        // What each category answered, to tell an unread category from one that really has
+        // nothing (GitHub #171).
+        var categoryItemCounts = new ConcurrentDictionary<int, int>();
+        var failedCategoryIds = new ConcurrentDictionary<int, byte>();
+
+        List<Category> BatchCategories(int batchIndex) => categories
+            .Skip(batchIndex * batchSize)
+            .Take(batchSize)
+            .ToList();
+
+        // Lists the streams of one batch of categories. Each category is asked once per run.
+        async Task<ConcurrentBag<(StreamInfo Stream, int CategoryId)>> FetchBatchAsync(List<Category> batchCategories)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var batchCategories = categories
-                .Skip(batchIndex * batchSize)
-                .Take(batchSize)
-                .ToList();
-
-            _logger.LogInformation(
-                "Processing movie batch {Batch}/{Total} ({Count} categories)...",
-                batchIndex + 1,
-                totalBatches,
-                batchCategories.Count);
-
-            CurrentProgress.MoviePhase = $"Collecting movies (batch {batchIndex + 1}/{totalBatches})";
-
-            // Collect movies from this batch of categories
-            var batchMovies = new List<(StreamInfo Stream, HashSet<int> CategoryIds)>();
-            var batchCategoryMap = new ConcurrentDictionary<int, HashSet<int>>();
             var streamBag = new ConcurrentBag<(StreamInfo Stream, int CategoryId)>();
-
             await Parallel.ForEachAsync(
                 batchCategories,
                 new ParallelOptions
@@ -1410,6 +1585,7 @@ public partial class StrmSyncService
                     {
                         var streams = await _client.GetVodStreamsByCategoryAsync(connectionInfo, category.CategoryId, ct)
                             .ConfigureAwait(false);
+                        categoryItemCounts[category.CategoryId] = streams.Count;
                         foreach (var stream in streams)
                         {
                             if (ContentExclusionFilter.IsExcluded(excludedVodSet, stream.StreamId))
@@ -1428,8 +1604,69 @@ public partial class StrmSyncService
                     {
                         _logger.LogWarning(ex, "Failed to fetch VOD streams for category {CategoryId} ({CategoryName})", category.CategoryId, category.CategoryName);
                         Interlocked.Increment(ref errors);
+                        Interlocked.Increment(ref categoryFetchFailures);
+                        failedCategoryIds.TryAdd(category.CategoryId, 0);
                     }
                 }).ConfigureAwait(false);
+            return streamBag;
+        }
+
+        // A stream is written in the first batch it turns up in, and that batch's categories decide
+        // its mapped folders. Its language label is read over all of its categories, though, as the
+        // first rule matching any of them wins. With several batches, a later batch may hold the
+        // category that rule matches, so all listings are read before the first batch is written;
+        // each batch then uses its listing from here instead of asking the provider again. The
+        // batch order stays the provider's: sorting categories by rule instead moved films between
+        // mapped folders (firestaerter3 on #201).
+        var prefetchedBatches = new Dictionary<int, ConcurrentBag<(StreamInfo Stream, int CategoryId)>>();
+        Dictionary<int, HashSet<int>>? allCategoryIdsByStream = null;
+        if (groupByTmdb && languageRules.Count > 0 && totalBatches > 1)
+        {
+            allCategoryIdsByStream = new Dictionary<int, HashSet<int>>();
+            for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                CurrentProgress.MoviePhase = $"Listing movie categories for language labels (batch {batchIndex + 1}/{totalBatches})";
+                var listing = await FetchBatchAsync(BatchCategories(batchIndex)).ConfigureAwait(false);
+                prefetchedBatches[batchIndex] = listing;
+                foreach (var (stream, categoryId) in listing)
+                {
+                    if (!allCategoryIdsByStream.TryGetValue(stream.StreamId, out var streamCategories))
+                    {
+                        streamCategories = new HashSet<int>();
+                        allCategoryIdsByStream[stream.StreamId] = streamCategories;
+                    }
+
+                    streamCategories.Add(categoryId);
+                }
+            }
+
+            _logger.LogInformation(
+                "Listed the movies of all {Count} categories before writing, so language labels see every category a stream sits in",
+                categories.Count);
+        }
+
+        // Process categories in batches to reduce memory usage
+        for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var batchCategories = BatchCategories(batchIndex);
+
+            _logger.LogInformation(
+                "Processing movie batch {Batch}/{Total} ({Count} categories)...",
+                batchIndex + 1,
+                totalBatches,
+                batchCategories.Count);
+
+            CurrentProgress.MoviePhase = $"Collecting movies (batch {batchIndex + 1}/{totalBatches})";
+
+            // Collect movies from this batch of categories
+            var batchMovies = new List<(StreamInfo Stream, HashSet<int> CategoryIds)>();
+            var batchCategoryMap = new ConcurrentDictionary<int, HashSet<int>>();
+            var streamBag = prefetchedBatches.Remove(batchIndex, out var prefetched)
+                ? prefetched
+                : await FetchBatchAsync(batchCategories).ConfigureAwait(false);
 
             // Process collected streams to build category membership
             foreach (var (stream, categoryId) in streamBag)
@@ -1477,65 +1714,56 @@ public partial class StrmSyncService
                 }).ToList();
 
                 // Track existing STRM paths for unchanged movies (orphan protection)
+                var writeAgain = new List<(StreamInfo Stream, HashSet<int> CategoryIds)>();
                 foreach (var m in unchangedMovies)
                 {
-                    string movieName = SanitizeFileName(m.Stream.Name, provider.CustomTitleRemoveTerms);
-                    int? year = ExtractYear(m.Stream.Name);
-                    string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
-
-                    var targetFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var categoryId in m.CategoryIds)
+                    // A stream dropped for its label is unchanged here and never reaches the write
+                    // path, but it still has to be a candidate, or the label's file would have no
+                    // one to go to when its holder leaves in an incremental run. Not in Dispatcharr
+                    // mode, where the setting has no effect (see the write path).
+                    // Which target folders it is a candidate in is decided per folder, as it may be
+                    // dropped in one and hold the label in another (firestaerter3 on #207).
+                    (string VersionLabel, string Url)? candidate = null;
+                    if (groupByTmdb
+                        && provider.OneStreamPerVersionLabel
+                        && !enableDispatcharrMode)
                     {
-                        if (folderMappings.TryGetValue(categoryId, out var mappedFolders))
+                        // Labelled over all of the stream's categories, as the write path labels it.
+                        // This batch's alone can miss the category a rule matches, and the stream
+                        // would wait on another label's file (firestaerter3 on #207).
+                        string? language = VersionLanguageLabeler.Resolve(
+                            (allCategoryIdsByStream?.GetValueOrDefault(m.Stream.StreamId) ?? m.CategoryIds)
+                                .Select(id => categoryNameById.GetValueOrDefault(id, string.Empty)),
+                            m.Stream.Name,
+                            languageRules,
+                            provider.VersionLanguageDefault,
+                            OnLanguageRuleTimeout);
+                        if (language != null)
                         {
-                            foreach (var folder in mappedFolders)
-                            {
-                                targetFolders.Add(folder);
-                            }
+                            candidate = (ExtractVersionLabel(m.Stream.Name, language) ?? language, MovieStreamUrl(connectionInfo, m.Stream.StreamId, m.Stream.ContainerExtension));
                         }
                     }
 
-                    if (targetFolders.Count == 0)
+                    string mName = SanitizeFileName(m.Stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
+                    int? mYear = ExtractYear(m.Stream.Name);
+                    string mBaseName = mYear.HasValue ? $"{mName} ({mYear})" : mName;
+                    if (KeepExistingMovieFiles(m.Stream.Name, m.Stream.StreamId, m.CategoryIds, provider, moviesPath, folderMappings, existingMovieFolders, groupingHint, syncedFiles, roleLedger, owners, candidate: candidate, streamFolders: streamFolders, hasTmdbOverride: tmdbOverrides.ContainsKey(mBaseName)))
                     {
-                        targetFolders.Add(string.Empty);
-                    }
-
-                    foreach (var targetFolder in targetFolders)
-                    {
-                        string movieBasePath = string.IsNullOrEmpty(targetFolder)
-                            ? moviesPath
-                            : Path.Combine(moviesPath, targetFolder);
-
-                        if (existingMovieFolders.TryGetValue(targetFolder, out var folderCache) &&
-                            folderCache.TryGetValue(baseName, out var existingFolderName))
-                        {
-                            if (!ShouldSkipUnmatchedMovie(
-                                provider.SkipUnmatchedMovies,
-                                tmdbOverrides.ContainsKey(baseName),
-                                providerTmdbId: null,
-                                autoLookupTmdbId: null,
-                                existingFolderName))
-                            {
-                                ProtectStrmFilesIn(Path.Combine(movieBasePath, existingFolderName), syncedFiles);
-                            }
-                        }
-
-                        // A grouped guest sits in the folder its owner named, which is not keyed by
-                        // its own base name, so the lookup above cannot find it and cleanup would
-                        // delete a file the provider still lists. The snapshot remembers where the
-                        // file went (GitHub #88). Only the guest's own file is protected: marking
-                        // the whole shared folder would also keep a departed owner's file alive
-                        // forever (codex review).
-                        if (groupingHint != null
-                            && groupingHint.Movies.TryGetValue(m.Stream.StreamId, out var recordedMovie)
-                            && !string.IsNullOrEmpty(recordedMovie.FolderName))
-                        {
-                            ProtectGuestStrmIn(Path.Combine(movieBasePath, recordedMovie.FolderName), m.Stream.StreamId, syncedFiles);
-                        }
+                        writeAgain.Add(m);
                     }
                 }
 
-                var skipped = unchangedMovies.Count;
+                // A candidate whose recorded folder is gone has nowhere to wait: cleanup took the
+                // departed holder's file and the then empty folder in a run that could not hand it
+                // over. It goes through the write path, as in a full sync, instead of staying
+                // missing until one (firestaerter3 on #207).
+                if (writeAgain.Count > 0)
+                {
+                    _logger.LogInformation("Incremental sync: writing {Count} unchanged movies again (recorded folder gone, or a file left from before one stream per label)", writeAgain.Count);
+                    batchMovies.AddRange(writeAgain);
+                }
+
+                var skipped = unchangedMovies.Count - writeAgain.Count;
                 if (skipped > 0)
                 {
                     _logger.LogInformation("Incremental sync: skipping {Skipped} unchanged movies, processing {Count} changed", skipped, batchMovies.Count);
@@ -1550,7 +1778,7 @@ public partial class StrmSyncService
             {
                 var moviesToPreFetch = batchMovies.Where(m =>
                 {
-                    string movieName = SanitizeFileName(m.Stream.Name, provider.CustomTitleRemoveTerms);
+                    string movieName = SanitizeFileName(m.Stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                     int? year = ExtractYear(m.Stream.Name);
                     string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
                     if (tmdbOverrides.ContainsKey(baseName))
@@ -1606,7 +1834,7 @@ public partial class StrmSyncService
                             finally
                             {
                                 var count = Interlocked.Increment(ref preFetched);
-                                string name = SanitizeFileName(movieEntry.Stream.Name, provider.CustomTitleRemoveTerms);
+                                string name = SanitizeFileName(movieEntry.Stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                                 CurrentProgress.MoviePhase = $"Fetching movie info (batch {batchIndex + 1}/{totalBatches}): {name} ({count}/{preFetchTotal})";
                             }
                         }).ConfigureAwait(false);
@@ -1676,7 +1904,7 @@ public partial class StrmSyncService
                 // depend on how the parallel loop below happened to schedule them.
                 foreach (var candidate in batchMovies.OrderBy(m => m.Stream.StreamId))
                 {
-                    string candidateName = SanitizeFileName(candidate.Stream.Name, provider.CustomTitleRemoveTerms);
+                    string candidateName = SanitizeFileName(candidate.Stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                     int? candidateYear = ExtractYear(candidate.Stream.Name);
                     string candidateBaseName = candidateYear.HasValue ? $"{candidateName} ({candidateYear})" : candidateName;
 
@@ -1725,10 +1953,21 @@ public partial class StrmSyncService
 
                 try
                 {
-                    string movieName = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms);
+                    string movieName = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                     int? year = ExtractYear(stream.Name);
                     string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
-                    string? versionLabel = ExtractVersionLabel(stream.Name);
+                    // Labels tell the versions of a grouped film apart; without grouping there are
+                    // none, and the earlier file names stay (CodeRabbit).
+                    string? languageLabel = groupByTmdb
+                        ? VersionLanguageLabeler.Resolve(
+                            (allCategoryIdsByStream?.GetValueOrDefault(stream.StreamId) ?? categoryIds)
+                                .Select(id => categoryNameById.GetValueOrDefault(id, string.Empty)),
+                            stream.Name,
+                            languageRules,
+                            provider.VersionLanguageDefault,
+                            OnLanguageRuleTimeout)
+                        : null;
+                    string? versionLabel = ExtractVersionLabel(stream.Name, languageLabel);
 
                     CurrentProgress.MoviePhase = $"Syncing Movies (batch {batchIndex + 1}/{totalBatches}): {baseName}";
 
@@ -1753,8 +1992,69 @@ public partial class StrmSyncService
                     // Quick check: does a folder for this movie already exist? If so, skip API calls
                     // Uses pre-scanned cache for O(1) lookup instead of filesystem scan
                     string? existingFolderName = null;
+
+                    // A stream whose file is already in a folder stays there while its title is
+                    // the one the last sync recorded. The name alone was not enough: a full sync over
+                    // an existing tree re-placed 65 streams, 21 into a namesake folder of another film
+                    // ("The Meg") and 44 guests, which are named unlike their group's folder, into a
+                    // folder of their own after the provider answered without a tmdb_id. A renamed
+                    // stream still follows its new name.
+                    MovieSnapshot? recordedPlacement = groupingHint != null
+                        && groupingHint.Movies.TryGetValue(stream.StreamId, out var recordedMovie)
+                        && string.Equals(recordedMovie.Name, stream.Name, StringComparison.Ordinal)
+                            ? recordedMovie
+                            : null;
+                    if (recordedPlacement != null)
+                    {
+                        foreach (var targetFolder in targetFolders)
+                        {
+                            if (streamFolders.TryGetValue(targetFolder, out var onDiskIndex)
+                                && onDiskIndex.TryGetValue(stream.StreamId, out var foldersOnDisk))
+                            {
+                                existingFolderName = MovieFolderIndex.Pick(foldersOnDisk, recordedPlacement.FolderName);
+                                if (foldersOnDisk.Count > 1)
+                                {
+                                    _logger.LogWarning(
+                                        "Movie stream {StreamId} has files in {Count} folders ({Folders}); staying in {Folder}",
+                                        stream.StreamId,
+                                        foldersOnDisk.Count,
+                                        string.Join(", ", foldersOnDisk),
+                                        existingFolderName);
+                                }
+
+                                break;
+                            }
+                        }
+                    }
+
+                    // A stream dropped for its label has no file to be found by, so it would fall back
+                    // to its name on every later run, the very path that misplaced the 65. Its recorded
+                    // folder holds it instead, while that folder is still there (final review). This
+                    // holds with the setting off too: the run that turns it off brings the dropped
+                    // streams back, and still without a file to find them by (CodeRabbit on #207).
+                    if (existingFolderName == null
+                        && recordedPlacement is { FolderName.Length: > 0 }
+                        && groupByTmdb
+                        && languageLabel != null)
+                    {
+                        foreach (var targetFolder in targetFolders)
+                        {
+                            string recordedBase = string.IsNullOrEmpty(targetFolder) ? moviesPath : Path.Combine(moviesPath, targetFolder);
+                            if (Directory.Exists(Path.Combine(recordedBase, recordedPlacement.FolderName)))
+                            {
+                                existingFolderName = recordedPlacement.FolderName;
+                                break;
+                            }
+                        }
+                    }
+
                     foreach (var targetFolder in targetFolders)
                     {
+                        if (existingFolderName != null)
+                        {
+                            break;
+                        }
+
                         if (existingMovieFolders.TryGetValue(targetFolder, out var folderCache) &&
                             folderCache.TryGetValue(baseName, out var cachedFolder))
                         {
@@ -2016,17 +2316,35 @@ public partial class StrmSyncService
                             // This line asked one host for the uuid and pointed the STRM file at
                             // another (GitHub #113).
                             string providerStreamUrl = $"{provider.EffectiveDispatcharrBaseUrl}/proxy/vod/movie/{uuid}?stream_id={providers[i].StreamId}";
-                            string strmFileName = BuildMovieStrmFileName(folderName, i == 0 ? null : $"Version {i + 1}", provider.RegexRemovalPatterns);
+                            // The language label leads, so all of one language's providers stay
+                            // together in the picker: "DE", "DE Version 2".
+                            string strmFileName = BuildMovieStrmFileName(
+                                folderName,
+                                VersionLanguageLabeler.Combine(languageLabel, i == 0 ? null : $"Version {i + 1}"),
+                                provider.RegexRemovalPatterns);
                             strmEntries.Add((providerStreamUrl, strmFileName));
                         }
                     }
                     else
                     {
-                        string extension = string.IsNullOrEmpty(stream.ContainerExtension) ? "mp4" : stream.ContainerExtension;
-                        string streamUrl = $"{connectionInfo.BaseUrl}/movie/{connectionInfo.UserName}/{connectionInfo.Password}/{stream.StreamId}.{extension}";
+                        string streamUrl = MovieStreamUrl(connectionInfo, stream.StreamId, stream.ContainerExtension);
                         string strmFileName = BuildMovieStrmFileName(folderName, versionLabel, provider.RegexRemovalPatterns);
                         strmEntries.Add((streamUrl, strmFileName));
                     }
+
+                    // One stream per version label (Mirco 16.11.): a second stream with this label is
+                    // not written, the lowest stream id keeps the file. Not in Dispatcharr mode at all:
+                    // whether a stream goes through Dispatcharr is only known once it is fetched, so an
+                    // incremental run could not tell which unchanged streams wait on a label, and a
+                    // label whose holder left would have no one to go to.
+                    // Only in a folder named by a TMDB id: that the streams are one film is then
+                    // established. Two films that share a title and have no id share a folder too,
+                    // and dropping one would lose a film, not a spare stream (CodeRabbit on #207).
+                    bool oneStreamPerLabel = groupByTmdb
+                        && provider.OneStreamPerVersionLabel
+                        && languageLabel != null
+                        && !enableDispatcharrMode
+                        && FolderIdentity.TryParseTmdbId(folderName, out _);
 
                     bool anyCreated = false;
                     bool anyUpdated = false;
@@ -2041,6 +2359,84 @@ public partial class StrmSyncService
                             ? moviesPath
                             : Path.Combine(moviesPath, targetFolder);
                         string movieFolder = Path.Combine(movieBasePath, folderName);
+
+                        // One folder holds one primary file, named like the folder, and every other
+                        // stream that lands there keeps its own file under "<name> - <stream id>".
+                        // That covers a guest of a TMDB group and equally two streams that share a
+                        // title without an id. The role is decided once per folder, not per file, so
+                        // a stream with several Dispatcharr files keeps all of them on one side.
+                        // With a language label the guest's file name carries its own label ("… - EN"),
+                        // so it only collides with the owner when both have the same label. It then
+                        // claims its own name like any primary and falls back to "<name> - <stream id>"
+                        // only when that name is taken; the version picker shows "EN", not "EN - 123".
+                        bool guestHasOwnName = joinedGroupFolder && languageLabel != null;
+                        bool asAlternative = joinedGroupFolder && !guestHasOwnName;
+
+                        // The stream whose primary this one is waiting behind: the owner of the TMDB
+                        // group it joined, or the stream the file on disk names. Null when the holder
+                        // is another stream of this run. Only the complete catalogue says whether it
+                        // is still listed, so the roles are settled after the last batch.
+                        int? waitsOn = asAlternative ? groupOwnerStreamId : null;
+                        string primaryPath = Path.Combine(movieFolder, strmEntries[0].StrmFileName);
+                        bool primaryHeld = false;
+                        bool versionDropped = false;
+                        if (!asAlternative)
+                        {
+                            // A primary left on disk by an earlier run stays with its stream, whatever
+                            // order the parallel loop reaches them in, as long as that stream is
+                            // listed. Written as an alternative for now: if the stream turns out to be
+                            // gone, the settle step hands the primary over in place. Otherwise the
+                            // first stream to claim the name holds it for now, and the settle step
+                            // gives it to the lowest stream id of a folder this run wrote.
+                            // With one stream per label there is no alternative: the stream is a
+                            // candidate for the label's file instead, which the settle step gives to
+                            // the lowest listed id. A file of another provider keeps the old way.
+                            int? onDisk = StrmOwnerOnDisk(primaryPath, stream.StreamId, owners);
+                            if (onDisk is int otherStream)
+                            {
+                                if (oneStreamPerLabel && otherStream != StrmOwnerResolver.OtherProvider)
+                                {
+                                    versionDropped = true;
+                                }
+                                else
+                                {
+                                    asAlternative = true;
+                                    waitsOn = otherStream == StrmOwnerResolver.OtherProvider ? null : otherStream;
+                                }
+                            }
+                            else if (claimedPaths.TryAdd(primaryPath, 0))
+                            {
+                                primaryHeld = true;
+                                roleLedger.RegisterPrimary(
+                                    primaryPath,
+                                    stream.StreamId,
+                                    established: owners.OwnerOf(ReadStrmUrl(primaryPath)) == stream.StreamId);
+                            }
+                            else if (oneStreamPerLabel)
+                            {
+                                versionDropped = true;
+                            }
+                            else
+                            {
+                                asAlternative = true;
+                            }
+                        }
+
+                        if (versionDropped)
+                        {
+                            // Not written. A file this stream wrote before in this folder, typically
+                            // "… - DE - <id>.strm" from before the setting, goes after the last batch:
+                            // orphan cleanup may be off, and an unchanged run protects any file naming
+                            // the stream. Not now, as the holder may turn out to be gone in a run that
+                            // cannot hand its file over.
+                            roleLedger.RegisterCandidate(primaryPath, stream.StreamId, strmEntries[0].StreamUrl);
+                            droppedForLabel.Add((movieFolder, stream.StreamId, primaryPath));
+                            Interlocked.Increment(ref movieVersionsDropped);
+                            continue;
+                        }
+
+                        // The files of this stream in this folder that hold its URL after this run.
+                        var ownFilesNow = new List<string>();
 
                         foreach (var (streamUrl, strmFileName) in strmEntries)
                         {
@@ -2057,10 +2453,38 @@ public partial class StrmSyncService
                         // it would collide with the title that named it. That is the feature working,
                         // not a provider quirk: keep both and tell them apart by stream id. The
                         // owner keeps the plain name, so neither file is renamed on a later sync.
-                        if (joinedGroupFolder)
+                        if (asAlternative)
                         {
-                            string groupedName = $"{Path.GetFileNameWithoutExtension(strmFileName)} - {stream.StreamId}{Path.GetExtension(strmFileName)}";
-                            strmPath = Path.Combine(movieFolder, groupedName);
+                            string plainPath = strmPath;
+                            string? alternativePath = AlternativePath(movieFolder, strmFileName, stream.StreamId, owners);
+                            if (alternativePath is null)
+                            {
+                                // The name is taken by a file whose URL belongs to another stream or
+                                // provider, for instance a tag inherited from a provider that was
+                                // removed. Leave it alone: it is neither registered nor protected
+                                // here, so cleanup judges it by its own owner. Recorded as failed so
+                                // the snapshot leaves the stream out and the next incremental sync
+                                // treats it as new, once the blocking file has been cleaned up.
+                                Interlocked.Increment(ref nameCollisions);
+                                failedItems.Add(new FailedItem
+                                {
+                                    ItemType = "Movie",
+                                    ItemId = stream.StreamId,
+                                    Name = stream.Name,
+                                    ErrorMessage = $"STRM name collision: {Path.GetFileName(plainPath)} has an alternative held by another stream or provider. Not written, so the next sync retries it",
+                                });
+                                _logger.LogWarning(
+                                    "STRM name collision for movie {MovieName}: the alternative file of stream {StreamId} is held by another stream or provider; refusing to overwrite it",
+                                    baseName,
+                                    stream.StreamId);
+                                continue;
+                            }
+
+                            strmPath = alternativePath;
+                            // A guest with its own label that only shares that label with another
+                            // stream is a same-name pair, not a guest waiting on the owner, so the
+                            // lowest stream id gets the plain name as for any such pair.
+                            roleLedger.RegisterAlternative(plainPath, stream.StreamId, strmPath, waitsOn, joinedGroupFolder && !guestHasOwnName, processed: true);
                         }
 
                         // Only now, once the final name is known. Protecting the pre-rename path
@@ -2068,7 +2492,7 @@ public partial class StrmSyncService
                         // departed owner's file would never be cleaned up (codex review).
                         syncedFiles.TryAdd(strmPath, 0);
 
-                        if (!claimedPaths.TryAdd(strmPath, 0))
+                        if (!(primaryHeld && string.Equals(strmPath, primaryPath, StringComparison.Ordinal)) && !claimedPaths.TryAdd(strmPath, 0))
                         {
                             Interlocked.Increment(ref nameCollisions);
                             _logger.LogWarning(
@@ -2083,11 +2507,13 @@ public partial class StrmSyncService
                         {
                             if (StrmContentMatches(strmPath, streamUrl))
                             {
+                                ownFilesNow.Add(strmPath);
                                 continue;
                             }
 
                             // Stream URL changed, update the STRM file
                             await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                            ownFilesNow.Add(strmPath);
                             anyUpdated = true;
                             allSkipped = false;
                             continue;
@@ -2102,7 +2528,9 @@ public partial class StrmSyncService
                         try
                         {
                             await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                            ownFilesNow.Add(strmPath);
                             anyCreated = true;
+                            roleLedger.NoteCreated(strmPath);
                         }
                         catch (IOException) when (File.Exists(strmPath))
                         {
@@ -2121,6 +2549,16 @@ public partial class StrmSyncService
 
                         _logger.LogDebug("Created movie STRM: {StrmPath}", strmPath);
                         } // end strmEntries foreach
+
+                        // A label change renames the stream's file: labels turned on or off, or a
+                        // rule changed. The file it wrote before is removed here, once the current one
+                        // holds the URL: orphan cleanup may be off or held back by its threshold, and
+                        // an unchanged run protects any file whose URL is the stream's, so both would
+                        // stay (CodeRabbit). Only while labels may have renamed it (see removeSupersededFiles).
+                        if (removeSupersededFiles && ownFilesNow.Count > 0)
+                        {
+                            RemoveSupersededStrm(movieFolder, stream.StreamId, ownFilesNow, claimedPaths, owners, supersededFiles);
+                        }
 
                         // Write NFO with provider ID and/or media info (only for first target folder)
                         if (anyCreated && firstTargetFolder == targetFolder)
@@ -2213,7 +2651,8 @@ public partial class StrmSyncService
                                     youtubeTrailerId: vodInfo?.Info?.YoutubeTrailer,
                                     dateAdded: AddedDateParser.Parse(stream.Added),
                                     posterUrl: vodInfo?.Info?.MovieImage ?? stream.StreamIcon,
-                                    backdropUrl: vodInfo?.Info?.BackdropPaths.FirstOrDefault()).ConfigureAwait(false);
+                                    backdropUrl: vodInfo?.Info?.BackdropPaths.FirstOrDefault(),
+                                    genres: genreNormalizer).ConfigureAwait(false);
                                 }
                                 catch
                                 {
@@ -2305,11 +2744,144 @@ public partial class StrmSyncService
             streamBag = null!;
         } // End of batch loop
 
+        // After every batch, because a movie of an unread category may still have been listed
+        // under another category, and then it was written normally.
+        // Before the role ledger settles: the files kept here are in syncedFiles by then, so a new
+        // stream that wrote an alternative next to a kept primary does not take it over.
+        int keptForUnread = KeepItemsOfUnreadCategories(
+            "VOD",
+            provider,
+            categories,
+            categoryItemCounts,
+            failedCategoryIds,
+            selection.ShouldSync,
+            unread.PreviousSnapshot?.Movies,
+            m => m.CategoryId,
+            unread.PreviousSnapshot?.UnreadMovieCategoriesSince,
+            id => processedStreamIds.ContainsKey(id),
+            id => ContentExclusionFilter.IsExcluded(excludedVodSet, id),
+            unread.MovieCategoryIds,
+            unread.MovieCategoriesSince,
+            (id, entry) =>
+            {
+                // Own files only: a group's folder also holds guests from categories that did
+                // answer, and one they no longer list must still be cleaned up (codex review).
+                // Every mapped folder, not only the recorded category's: the snapshot keeps one
+                // category per movie, and in Multiple folder mode a movie listed in several has a
+                // copy in each. Own files only, so other streams' copies are not affected.
+                KeepExistingMovieFiles(entry.Name, id, AllMappedCategories(folderMappings, entry.CategoryId), provider, moviesPath, folderMappings, existingMovieFolders, unread.PreviousSnapshot, syncedFiles, roleLedger, owners, ownFilesOnly: true);
+                unread.KeptMovies[id] = entry;
+            },
+            (id, entry) => KeepExistingMovieFiles(entry.Name, id, [entry.CategoryId], provider, moviesPath, folderMappings, existingMovieFolders, unread.PreviousSnapshot, syncedFiles, roleLedger, owners, ownFilesOnly: true));
+        result.MoviesKeptForUnreadCategories += keptForUnread;
+
+        // Every category batch is in, so the catalogue is complete now. A category that could not be
+        // fetched leaves it incomplete, and then no stream counts as gone: it may be in that category.
+        // A movie kept for an unread category is still listed as far as this run knows, so it counts
+        // as present and keeps its primary (GitHub #171).
+        roleLedger.SetCatalogue(processedStreamIds.Keys.Concat(unread.KeptMovies.Keys), categoryFetchFailures == 0);
+        unread.MovieListingComplete = categoryFetchFailures == 0 && categories.Count > 0;
+        if (categoryFetchFailures > 0)
+        {
+            _logger.LogWarning(
+                "{Count} VOD categories could not be fetched, so no movie primary is handed over or promoted this sync: a stream that looks gone may only be in a category that failed",
+                categoryFetchFailures);
+        }
+
+        // The earlier files of streams dropped for their label, typically a file of a label the stream
+        // no longer has, which may free that label for another stream. With every category read they
+        // go before the handover below, so a freed label can be handed over in this run. The stream's
+        // own alternative of the label it waits on stays until after the handover (below).
+        if (categoryFetchFailures == 0)
+        {
+            foreach (var (droppedFolder, droppedStream, labelPath) in droppedForLabel)
+            {
+                RemoveSupersededStrm(
+                    droppedFolder,
+                    droppedStream,
+                    OwnAlternativesOfLabel(droppedFolder, Path.GetFileName(labelPath), droppedStream, owners),
+                    claimedPaths,
+                    owners,
+                    supersededFiles);
+            }
+        }
+
+        // Streams that wrote an alternative next to the primary of a stream the provider no longer
+        // lists take that file over in place, and the lowest stream id of a folder this sync wrote
+        // gets the plain name. Both need the whole catalogue, which no single batch has.
+        foreach (var change in roleLedger.SettleNewStreams(syncedFiles, claimedPaths))
+        {
+            if (change.Kind == "handover")
+            {
+                _logger.LogInformation(
+                    "Movie STRM version handed over: stream {StreamId} holds {Primary}, was stream {Previous}",
+                    change.StreamId,
+                    Path.GetFileName(change.PrimaryPath),
+                    change.PreviousStreamId);
+
+                // A label's file changing hands says nothing about the folder, unless the stream
+                // that left was the group's owner and the new holder was its guest.
+                if (change.PreviousStreamId is int previous
+                    && !roleLedger.IsListed(previous)
+                    && EffectiveMovieIdentity(movieIdentities, groupingHint, change.StreamId).GroupOwnerStreamId == previous)
+                {
+                    ReassignGroupOwner(change.StreamId, allCollectedMovies, movieIdentities, groupingHint);
+                }
+
+                Interlocked.Increment(ref moviesUpdated);
+                continue;
+            }
+
+            _logger.LogInformation(
+                "Movie STRM role settled ({Kind}): stream {StreamId} holds {Primary}, moved from {Previous}",
+                change.Kind,
+                change.StreamId,
+                Path.GetFileName(change.PrimaryPath),
+                Path.GetFileName(change.PreviousPath));
+            ReassignGroupOwner(change.StreamId, allCollectedMovies, movieIdentities, groupingHint);
+
+            // The alternative this stream wrote was counted as a new movie, but the takeover only rewrote
+            // an existing primary in place, which is an update.
+            if (change.Kind == "takeover" && moviesCreated > 0)
+            {
+                moviesCreated--;
+                moviesUpdated++;
+            }
+        }
+
+        // A dropped stream's alternative of the label it waits on, typically "… - EN - <id>.strm" from
+        // before the setting. It goes once the label's file names a stream that is still listed, so
+        // the film keeps a playable file for that label; that stream may be the dropped one itself,
+        // when the handover gave it the label. That is known only after the handover above, and
+        // only with every category read: a run that could not hand the label over, or whose
+        // handover failed, keeps the stream's files, as orphan cleanup may take the departed
+        // holder's file (CodeRabbit on #207).
+        foreach (var (droppedFolder, droppedStream, labelPath) in droppedForLabel)
+        {
+            if (categoryFetchFailures == 0
+                && File.Exists(labelPath)
+                && owners.OwnerOf(ReadStrmUrl(labelPath)) is int labelHolder
+                && roleLedger.IsListed(labelHolder))
+            {
+                RemoveSupersededStrm(droppedFolder, droppedStream, [], claimedPaths, owners, supersededFiles);
+            }
+            else
+            {
+                ProtectOwnStrmFilesIn(droppedFolder, droppedStream, syncedFiles);
+            }
+        }
+
         // Update result with thread-safe counters
         result.MoviesCreated += moviesCreated;
         result.MoviesUpdated += moviesUpdated;
         result.MoviesSkipped += moviesSkipped;
         result.MovieNameCollisions += nameCollisions;
+        result.MovieVersionsDropped += movieVersionsDropped;
+        if (movieVersionsDropped > 0)
+        {
+            _logger.LogInformation("{Count} movie STRM files not written: another stream holds their version label (one stream per label)", movieVersionsDropped);
+        }
+
         result.MoviesDeferredForGrouping += groupingDeferred;
         result.AddErrors(errors);
         result.AddFailedItems(failedItems);
@@ -2354,9 +2926,13 @@ public partial class StrmSyncService
         ConcurrentBag<Series> allCollectedSeries,
         ConcurrentDictionary<int, SeriesStreamInfo> allSeriesInfoDict,
         ConcurrentDictionary<int, ItemIdentity> seriesIdentities,
+        UnreadCategories unread,
         CancellationToken cancellationToken)
     {
         var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+
+        // Every episode URL this provider writes starts with this (see the write loop below).
+        var seriesUrlPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/{connectionInfo.Password}/";
         var globalConfig = Plugin.Instance.Configuration;
         var categories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
         var processedSeriesIds = new ConcurrentDictionary<int, bool>();
@@ -2367,7 +2943,15 @@ public partial class StrmSyncService
         // rewrite those files. One pass with all of them off reads every series again.
         var enableDispatcharrMode = provider.EnableDispatcharrMode && !string.IsNullOrEmpty(provider.DispatcharrApiUser);
         var repairSeriesIds = SeriesIdsNeedRepair(provider, hintSnapshot);
-        var smartSkipSeries = provider.SmartSkipExisting && !repairSeriesIds;
+        // Smart skip judges a series by its snapshot entry or its file count, not by the URLs in its
+        // files, so after a login change it would keep the old login in every episode file.
+        var loginChanged = LoginChanged(provider, unread.PreviousSnapshot ?? hintSnapshot);
+        var smartSkipSeries = provider.SmartSkipExisting && !repairSeriesIds && !loginChanged;
+        if (loginChanged && provider.SmartSkipExisting)
+        {
+            _logger.LogInformation("Provider login changed, re-reading every series once so its episode files get the new one");
+        }
+
         if (repairSeriesIds)
         {
             _logger.LogInformation("Re-reading every series once to correct episode ids written in Dispatcharr Mode by earlier versions (GitHub #153)");
@@ -2488,13 +3072,22 @@ public partial class StrmSyncService
         var parallelism = Math.Max(1, provider.SyncParallelism);
         var enableMetadataLookup = globalConfig.EnableMetadataLookup;
         var enableProactiveMediaInfo = provider.EnableProactiveMediaInfo;
+        var genreNormalizer = GenreNormalizer.FromConfiguration(globalConfig);
         _logger.LogInformation("Processing series with parallelism={Parallelism}, smartSkip={SmartSkip}, metadataLookup={MetadataLookup}, proactiveMediaInfo={ProactiveMediaInfo}", parallelism, provider.SmartSkipExisting, enableMetadataLookup, enableProactiveMediaInfo);
 
         // Pre-scan existing series folders for fast skip-before-API-call detection
         // seriesFolderLookup provides O(1) lookup by (parentDir, baseName) instead of O(N) linear scan
+        //
+        // Built whatever the settings say. It was skipped with smart skip and orphan cleanup both
+        // off, as if only they read it, but the write path resolves every series folder through it
+        // too: without it a series whose id changed (the provider starts sending a TMDB id, a name
+        // lookup succeeds where it failed before) was written to a second folder named after the
+        // new id, next to the one it already had. And the incremental filter judges a series
+        // complete by the count recorded here, so with the index empty it re-read every series on
+        // every run.
         var existingSeriesFolderCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var seriesFolderLookup = new Dictionary<string, (string Path, int Count)>(StringComparer.OrdinalIgnoreCase);
-        if ((provider.SmartSkipExisting || provider.CleanupOrphans) && Directory.Exists(seriesPath))
+        if (Directory.Exists(seriesPath))
         {
             CurrentProgress.Phase = "Scanning existing series";
             _logger.LogInformation("Pre-scanning existing series folders...");
@@ -2522,10 +3115,9 @@ public partial class StrmSyncService
                         var strmCount = Directory.GetFiles(seriesDir, "*.strm", SearchOption.AllDirectories).Length;
                         existingSeriesFolderCounts.TryAdd(seriesDir, strmCount);
 
-                        // Build O(1) lookup: key = "parentDir|baseName" (strip " [...]" suffix)
+                        // Build O(1) lookup: key = "parentDir|baseName" (without the id tag)
                         var folderName = Path.GetFileName(seriesDir);
-                        var bracketIndex = folderName.LastIndexOf(" [", StringComparison.Ordinal);
-                        var baseKey = bracketIndex > 0 ? folderName[..bracketIndex] : folderName;
+                        var baseKey = FolderIdentity.StripIdTag(folderName);
                         var parentDir = Path.GetDirectoryName(seriesDir)!;
                         var lookupKey = parentDir + "|" + baseKey;
                         seriesFolderLookup.TryAdd(lookupKey, (seriesDir, strmCount));
@@ -2544,6 +3136,10 @@ public partial class StrmSyncService
 
         // Build the per-provider Series exclusion set once; read-only inside the parallel fetch.
         var excludedSeriesSet = ContentExclusionFilter.BuildSet(provider.ExcludedSeriesIds);
+
+        // What each category answered, as for movies (GitHub #171).
+        var categoryItemCounts = new ConcurrentDictionary<int, int>();
+        var failedCategoryIds = new ConcurrentDictionary<int, byte>();
 
         // Process categories in batches to reduce memory usage
         for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
@@ -2584,6 +3180,7 @@ public partial class StrmSyncService
                     {
                         var seriesList = await _client.GetSeriesByCategoryAsync(connectionInfo, category.CategoryId, ct)
                             .ConfigureAwait(false);
+                        categoryItemCounts[category.CategoryId] = seriesList.Count;
                         foreach (var series in seriesList)
                         {
                             if (ContentExclusionFilter.IsExcluded(excludedSeriesSet, series.SeriesId))
@@ -2602,6 +3199,7 @@ public partial class StrmSyncService
                     {
                         _logger.LogWarning(ex, "Failed to fetch series for category {CategoryId} ({CategoryName})", category.CategoryId, category.CategoryName);
                         Interlocked.Increment(ref errors);
+                        failedCategoryIds.TryAdd(category.CategoryId, 0);
                     }
                 }).ConfigureAwait(false);
 
@@ -2648,7 +3246,7 @@ public partial class StrmSyncService
                             int? year = ExtractYear(s.Series.Name);
                             string baseName = year.HasValue ? $"{seriesName} ({year})" : seriesName;
 
-                            if (HasCompleteExistingSeriesFolders(seriesPath, baseName, s.CategoryIds, folderMappings, seriesFolderLookup, prev.EpisodeCount))
+                            if (HasCompleteExistingSeriesFolders(seriesPath, baseName, s.CategoryIds, folderMappings, seriesFolderLookup, prev.EpisodeCount, prev.EpisodeNumbers, directoryCache))
                             {
                                 unchangedSeries.Add(s);
                                 return false; // Unchanged and locally complete
@@ -2761,7 +3359,8 @@ public partial class StrmSyncService
                     {
                         string basePath = string.IsNullOrEmpty(folder) ? seriesPath : Path.Combine(seriesPath, folder);
                         var key = basePath + "|" + sBase;
-                        if (!seriesFolderLookup.TryGetValue(key, out var m) || m.Count < hintEntry.EpisodeCount)
+                        if (!seriesFolderLookup.TryGetValue(key, out var m) || m.Count < hintEntry.EpisodeCount ||
+                            !EpisodeNumberSet.FolderHasEvery(m.Path, hintEntry.EpisodeNumbers, directoryCache))
                         {
                             return true; // Would not be smart-skipped
                         }
@@ -2870,7 +3469,8 @@ public partial class StrmSyncService
                             bool foundMatch = false;
                             var lookupKey = seriesBasePath + "|" + baseName;
                             if (seriesFolderLookup.TryGetValue(lookupKey, out var match) &&
-                                match.Count >= hintEntry.EpisodeCount)
+                                match.Count >= hintEntry.EpisodeCount &&
+                                EpisodeNumberSet.FolderHasEvery(match.Path, hintEntry.EpisodeNumbers, directoryCache))
                             {
                                 foundMatch = true;
                                 preSkipEpisodes += match.Count;
@@ -2886,7 +3486,7 @@ public partial class StrmSyncService
                                 // Add existing files to synced set (for orphan protection)
                                 try
                                 {
-                                    foreach (var strm in Directory.GetFiles(match.Path, "*.strm", SearchOption.AllDirectories))
+                                    foreach (var strm in directoryCache.GetOrAdd(match.Path, path => Directory.GetFiles(path, "*.strm", SearchOption.AllDirectories)))
                                     {
                                         syncedFiles.TryAdd(strm, 0);
                                     }
@@ -2936,6 +3536,12 @@ public partial class StrmSyncService
                     // Early return if no episodes
                     if (seriesInfo.Episodes == null || seriesInfo.Episodes.Count == 0)
                     {
+                        // Logged because this branch writes nothing and records no failure, so
+                        // without it a series that never appears leaves no trace (GitHub #193).
+                        _logger.LogInformation(
+                            "Skipping series {SeriesName} ({SeriesId}): the provider returned no episodes for it",
+                            series.Name,
+                            series.SeriesId);
                         Interlocked.Increment(ref seriesSkipped);
                         // Note: ItemsProcessed is incremented in finally block
                         return;
@@ -3042,9 +3648,32 @@ public partial class StrmSyncService
                                 break;
                             }
 
+                            // The count says nothing about whose files these are. After another
+                            // provider address or login (GitHub #184: the only provider replaced),
+                            // a same-named series would keep every episode on the old one. Every file
+                            // is checked, not only the first: a run that rewrote some episodes and then
+                            // failed on the series leaves a mix, and the count alone would keep the
+                            // rest on the old one (CodeRabbit on #190).
+                            if (existingStrms.Any(strm => ReadStrmUrl(strm)?.StartsWith(seriesUrlPrefix, StringComparison.Ordinal) != true))
+                            {
+                                anyNeedsSync = true;
+                                break;
+                            }
+
                             // Check if provider has more episodes than we have locally
-                            int providerEpisodeCount = seriesInfo.Episodes.Values.Sum(seasonEps => seasonEps.Count);
+                            int providerEpisodeCount = CountEpisodeFiles(seriesName, seriesInfo, provider);
                             if (existingStrms.Length < providerEpisodeCount)
+                            {
+                                anyNeedsSync = true;
+                                break;
+                            }
+
+                            // The count alone lets a file of an episode the provider no longer lists
+                            // stand in for one it now does: a duplicated season that goes from E01/E02
+                            // to E01/E03 still counts two (CodeRabbit on #213). Every listed episode
+                            // number needs a file in its season folder. The title is left out, so a
+                            // retitled episode keeps its file as before.
+                            if (!HasFileForEveryEpisode(seriesFolderPath, seriesName, seriesInfo, provider, existingStrms))
                             {
                                 anyNeedsSync = true;
                                 break;
@@ -3295,7 +3924,8 @@ public partial class StrmSyncService
                                 cast: series.Cast,
                                 rating: series.Rating,
                                 posterUrl: series.Cover,
-                                backdropUrl: series.BackdropPaths.FirstOrDefault()).ConfigureAwait(false);
+                                backdropUrl: series.BackdropPaths.FirstOrDefault(),
+                                genres: genreNormalizer).ConfigureAwait(false);
                         }
                     }
 
@@ -3352,6 +3982,30 @@ public partial class StrmSyncService
             seriesBag = null!;
         } // End of batch loop
 
+        int keptForUnread = KeepItemsOfUnreadCategories(
+            "Series",
+            provider,
+            categories,
+            categoryItemCounts,
+            failedCategoryIds,
+            selection.ShouldSync,
+            unread.PreviousSnapshot?.Series,
+            e => e.CategoryId,
+            unread.PreviousSnapshot?.UnreadSeriesCategoriesSince,
+            id => processedSeriesIds.ContainsKey(id),
+            id => ContentExclusionFilter.IsExcluded(excludedSeriesSet, id),
+            unread.SeriesCategoryIds,
+            unread.SeriesCategoriesSince,
+            (id, entry) =>
+            {
+                // Every mapped folder, for the same reason as movies: one category per series in the
+                // snapshot, a copy per mapped category on disk.
+                KeepExistingSeriesFiles(entry.Name, provider, seriesPath, AllMappedCategories(folderMappings, entry.CategoryId), folderMappings, seriesFolderLookup, syncedFiles);
+                unread.KeptSeries[id] = entry;
+            },
+            (id, entry) => KeepExistingSeriesFiles(entry.Name, provider, seriesPath, [entry.CategoryId], folderMappings, seriesFolderLookup, syncedFiles));
+        result.SeriesKeptForUnreadCategories += keptForUnread;
+
         // Update result with thread-safe counters
         result.SeriesCreated += seriesCreated;
         result.SeriesSkipped += seriesSkipped;
@@ -3393,6 +4047,74 @@ public partial class StrmSyncService
         }
 
         CurrentProgress.SeriesPhase = string.Empty;
+    }
+
+    /// <summary>
+    /// The number of episode files a sync can write for a series: one per distinct file name in each
+    /// season. A provider that lists an episode twice under two stream ids (GitHub #208) gets one
+    /// file for it, because the collision guard refuses the second. Counting the raw entries instead
+    /// made such a series look incomplete on every run, so it was fetched and rewritten each time.
+    /// </summary>
+    /// <param name="seriesName">The sanitized series name, as passed to <see cref="BuildEpisodeFileName"/>.</param>
+    /// <param name="info">The series info from the provider.</param>
+    /// <param name="provider">The provider, for its title and file name removal settings.</param>
+    /// <returns>The number of distinct episode files.</returns>
+    internal static int CountEpisodeFiles(string seriesName, SeriesStreamInfo info, ProviderConfig provider)
+    {
+        if (info.Episodes == null)
+        {
+            return 0;
+        }
+
+        var names = new HashSet<string>(PathClaimComparer);
+        foreach (var (seasonNumber, episodes) in info.Episodes)
+        {
+            foreach (var episode in episodes)
+            {
+                names.Add(seasonNumber.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" +
+                    BuildEpisodeFileName(seriesName, seasonNumber, episode, provider.CustomTitleRemoveTerms, provider.RegexRemovalPatterns));
+            }
+        }
+
+        return names.Count;
+    }
+
+    /// <summary>
+    /// Whether every episode number the provider lists has a STRM file in its season folder. An
+    /// episode is present when a file in its season folder carries its "SxxEyy" part, which keeps a
+    /// retitled episode's file as before, or when the file name a sync would write exists, for names
+    /// a removal pattern changed beyond that (CodeRabbit on #213).
+    /// </summary>
+    /// <param name="seriesFolderPath">The series folder.</param>
+    /// <param name="seriesName">The sanitized series name, as passed to <see cref="BuildEpisodeFileName"/>.</param>
+    /// <param name="info">The series info from the provider.</param>
+    /// <param name="provider">The provider, for its title and file name removal settings.</param>
+    /// <param name="existingStrms">Every STRM file under the series folder.</param>
+    /// <returns>True when no listed episode number is missing a file.</returns>
+    internal static bool HasFileForEveryEpisode(string seriesFolderPath, string seriesName, SeriesStreamInfo info, ProviderConfig provider, IEnumerable<string> existingStrms)
+    {
+        if (info.Episodes == null)
+        {
+            return true;
+        }
+
+        var files = new HashSet<string>(existingStrms, PathClaimComparer);
+        var present = EpisodeNumberSet.Present(files);
+
+        foreach (var (seasonNumber, episodes) in info.Episodes)
+        {
+            string seasonFolder = Path.Combine(seriesFolderPath, $"Season {seasonNumber}");
+            foreach (var episode in episodes)
+            {
+                if (!present.Contains(EpisodeNumberSet.Key(seasonFolder, seasonNumber, episode.EpisodeNum))
+                    && !files.Contains(Path.Combine(seasonFolder, BuildEpisodeFileName(seriesName, seasonNumber, episode, provider.CustomTitleRemoveTerms, provider.RegexRemovalPatterns))))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     internal static string BuildEpisodeFileName(string seriesName, int seasonNumber, Episode episode, string? customRemoveTerms = null, string? regexRemovalPatterns = null)
@@ -3469,7 +4191,9 @@ public partial class StrmSyncService
         IEnumerable<int> categoryIds,
         Dictionary<int, List<string>> folderMappings,
         Dictionary<string, (string Path, int Count)> seriesFolderLookup,
-        int expectedEpisodeCount)
+        int expectedEpisodeCount,
+        string? expectedEpisodeNumbers = null,
+        ConcurrentDictionary<string, string[]>? listing = null)
     {
         if (expectedEpisodeCount <= 0)
         {
@@ -3483,7 +4207,8 @@ public partial class StrmSyncService
                 : Path.Combine(seriesPath, targetFolder);
             var lookupKey = seriesBasePath + "|" + baseName;
             if (!seriesFolderLookup.TryGetValue(lookupKey, out var match) ||
-                match.Count < expectedEpisodeCount)
+                match.Count < expectedEpisodeCount ||
+                !EpisodeNumberSet.FolderHasEvery(match.Path, expectedEpisodeNumbers, listing))
             {
                 return false;
             }
@@ -3516,7 +4241,7 @@ public partial class StrmSyncService
         return targetFolders;
     }
 
-    internal static string SanitizeFileName(string? name, string? customRemoveTerms = null)
+    internal static string SanitizeFileName(string? name, string? customRemoveTerms = null, bool isMovie = false)
     {
         if (string.IsNullOrEmpty(name))
         {
@@ -3541,6 +4266,16 @@ public partial class StrmSyncService
 
         // Remove prefix language tags like "┃UK┃" or "| EN |" at start of name
         cleanName = PrefixLanguageTagPattern().Replace(cleanName, string.Empty);
+
+        // Remove a dash-style language prefix like "EN - " at start of name (GitHub #185)
+        cleanName = PrefixLanguageDashPattern().Replace(cleanName, string.Empty);
+
+        // Remove 3D and side-by-side tags; they become the version label (GitHub #186). Movies
+        // only: a series has no version picker, and "3D Show" and "Show" must stay two series.
+        if (isMovie)
+        {
+            cleanName = StripStereoTags(cleanName, null);
+        }
 
         // Remove language/country tags like "| UK |", "┃EN┃", "[DE]", "| FR |", etc.
         cleanName = LanguageTagPattern().Replace(cleanName, string.Empty);
@@ -3611,8 +4346,10 @@ public partial class StrmSyncService
 
         // Strip prefix language tags first (same as SanitizeFileName step 1)
         string cleanName = PrefixLanguageTagPattern().Replace(name, string.Empty);
+        cleanName = PrefixLanguageDashPattern().Replace(cleanName, string.Empty);
 
         var labels = new List<string>();
+        cleanName = StripStereoTags(cleanName, labels);
 
         // Each tag is stripped after it is collected, mirroring the order SanitizeFileName uses.
         // VersionTagPattern is anchored to the end of the name, so it cannot see the "V1" in
@@ -3652,6 +4389,77 @@ public partial class StrmSyncService
 
         return labels.Count > 0 ? string.Join(" ", labels) : null;
     }
+
+    /// <summary>
+    /// Builds the version label with a language label in front of the quality label.
+    /// <para>
+    /// Without a language label the result is exactly the one-argument overload's. With one, digit
+    /// resolution tokens are written as words ("2160p" becomes "4K"): Jellyfin makes a version whose
+    /// name carries such a token the default, which would let "EN 1080p" win over a plain "DE".
+    /// </para>
+    /// </summary>
+    /// <param name="name">The provider's stream name.</param>
+    /// <param name="languageLabel">The language label from <see cref="VersionLanguageLabeler"/>, or null.</param>
+    /// <returns>The version label, or null when the stream has none.</returns>
+    internal static string? ExtractVersionLabel(string? name, string? languageLabel)
+    {
+        string? quality = ExtractVersionLabel(name);
+        if (languageLabel == null)
+        {
+            return quality;
+        }
+
+        string? combined = VersionLanguageLabeler.Combine(languageLabel, quality);
+        return combined == null ? null : VersionLanguageLabeler.NormalizeResolutionTokens(combined);
+    }
+
+    /// <summary>
+    /// Takes 3D and side-by-side tags out of a title (GitHub #186). "3D" counts only at the start or
+    /// in brackets, because at the end it is usually part of the title ("Jackass 3D", "Step Up 3D");
+    /// SBS and HSBS count anywhere, since no title uses them as a word. A title that is nothing but
+    /// such a tag is kept as it is.
+    /// </summary>
+    /// <param name="name">The title.</param>
+    /// <param name="labels">Receives the tags found, as "3D", "SBS" or "HSBS"; null to discard them.</param>
+    /// <returns>The title without the tags.</returns>
+    internal static string StripStereoTags(string name, List<string>? labels)
+    {
+        var found = new List<string>();
+        string cleaned = StereoPrefixPattern().Replace(name, m =>
+        {
+            found.Add(NormaliseStereoTag(m.Groups["tag"].Value));
+            return string.Empty;
+        });
+        cleaned = StereoTagPattern().Replace(cleaned, m =>
+        {
+            found.Add(NormaliseStereoTag(m.Groups["tag"].Value));
+            return string.Empty;
+        });
+
+        // Judge what is left without the year and the other tags, which cleanup removes later anyway:
+        // "3D (2024)" or "3D 1080p" has no title besides the tag either (CodeRabbit on #191).
+        string rest = YearPattern().Replace(cleaned, string.Empty);
+        rest = DashYearSuffixPattern().Replace(rest, string.Empty);
+        rest = CodecTagPattern().Replace(rest, string.Empty);
+        rest = QualityTagPattern().Replace(rest, string.Empty);
+        rest = SourceTagPattern().Replace(rest, string.Empty);
+        if (found.Count == 0 || string.IsNullOrWhiteSpace(EmptyBracketsPattern().Replace(rest, string.Empty)))
+        {
+            return name;
+        }
+
+        labels?.AddRange(found.Distinct(StringComparer.Ordinal));
+        return cleaned;
+    }
+
+    private static string NormaliseStereoTag(string tag)
+        => tag.Equals("3D", StringComparison.OrdinalIgnoreCase)
+            ? "3D"
+            : tag.Replace("-", string.Empty, StringComparison.Ordinal).Replace(" ", string.Empty, StringComparison.Ordinal).Replace("_", string.Empty, StringComparison.Ordinal).ToUpperInvariant() switch
+            {
+                "SBS" => "SBS",
+                _ => "HSBS",
+            };
 
     internal static string BuildMovieStrmFileName(string folderName, string? versionLabel, string? regexRemovalPatterns = null)
     {
@@ -3810,7 +4618,7 @@ public partial class StrmSyncService
 
     /// <summary>
     /// Cleans the provider's original title for use as a search term. Not
-    /// <see cref="SanitizeFileName(string?, string?)"/>: that one is for file names, turns "Face/Off"
+    /// <see cref="SanitizeFileName(string?, string?, bool)"/>: that one is for file names, turns "Face/Off"
     /// into "Face_Off" and a colon into " - ", and returns "Unknown" for a placeholder, which
     /// would then be searched as a title. Only a trailing year is removed here.
     /// </summary>
@@ -3833,6 +4641,10 @@ public partial class StrmSyncService
         {
             return null;
         }
+
+        // A stereo tag after the year ("Avatar (2009) HSBS") would hide it from the end-anchored
+        // patterns below, and the movie would land in a folder without its year (CodeRabbit on #191).
+        name = StripStereoTags(name, null);
 
         // Try parenthetical year first: "Movie (2025)"
         var match = YearPattern().Match(name);
@@ -4070,23 +4882,426 @@ public partial class StrmSyncService
     }
 
     /// <summary>
-    /// Marks one grouped stream's own STRM as still wanted. Its file carries the stream id, so the
-    /// files its folder-mates own are deliberately left to answer for themselves.
+    /// Marks the STRM files a movie already has on disk as still wanted, for a movie this run
+    /// does not write: unchanged in an incremental sync, or listed in a category the provider did
+    /// not answer for (GitHub #171).
     /// </summary>
-    /// <param name="folder">Shared folder to look in. Missing folders are ignored.</param>
-    /// <param name="streamId">The stream whose file should survive cleanup.</param>
+    /// <returns>
+    /// True when the stream has to go through the write path this run: it is a candidate for a
+    /// label's file whose recorded folder is gone, or it still has an alternative of a label another
+    /// stream holds.
+    /// </returns>
+    private static bool KeepExistingMovieFiles(
+        string title,
+        int streamId,
+        IEnumerable<int> categoryIds,
+        ProviderConfig provider,
+        string moviesPath,
+        Dictionary<int, List<string>> folderMappings,
+        Dictionary<string, Dictionary<string, string>> existingMovieFolders,
+        ContentSnapshot? groupingHint,
+        ConcurrentDictionary<string, byte> syncedFiles,
+        MovieRoleLedger roleLedger,
+        StrmOwnerResolver owners,
+        bool ownFilesOnly = false,
+        (string VersionLabel, string Url)? candidate = null,
+        Dictionary<string, Dictionary<int, List<string>>>? streamFolders = null,
+        bool hasTmdbOverride = false)
+    {
+        bool writeAgain = false;
+        string movieName = SanitizeFileName(title, provider.CustomTitleRemoveTerms, isMovie: true);
+        int? year = ExtractYear(title);
+        string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
+
+        // The owner of the TMDB group this stream was a guest of, from the last sync. Its
+        // alternative waits on that owner's primary, not on a name built from its own label.
+        int? recordedGroupOwner = groupingHint != null
+            && groupingHint.Movies.TryGetValue(streamId, out var record)
+            && record.GroupOwnerStreamId is int groupOwner
+            && groupOwner != streamId
+                ? groupOwner
+                : null;
+
+        var targetFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var categoryId in categoryIds)
+        {
+            if (folderMappings.TryGetValue(categoryId, out var mappedFolders))
+            {
+                foreach (var folder in mappedFolders)
+                {
+                    targetFolders.Add(folder);
+                }
+            }
+        }
+
+        if (targetFolders.Count == 0)
+        {
+            targetFolders.Add(string.Empty);
+        }
+
+        foreach (var targetFolder in targetFolders)
+        {
+            string movieBasePath = string.IsNullOrEmpty(targetFolder)
+                ? moviesPath
+                : Path.Combine(moviesPath, targetFolder);
+
+            if (existingMovieFolders.TryGetValue(targetFolder, out var folderCache) &&
+                folderCache.TryGetValue(baseName, out var existingFolderName))
+            {
+                if (!ShouldSkipUnmatchedMovie(
+                    provider.SkipUnmatchedMovies,
+                    hasTmdbOverride,
+                    providerTmdbId: null,
+                    autoLookupTmdbId: null,
+                    existingFolderName))
+                {
+                    if (ownFilesOnly)
+                    {
+                        ProtectOwnStrmFilesIn(Path.Combine(movieBasePath, existingFolderName), streamId, syncedFiles);
+                    }
+                    else
+                    {
+                        ProtectOwnStrmIn(Path.Combine(movieBasePath, existingFolderName), streamId, syncedFiles, roleLedger, owners, keepUnattributed: true, recordedGroupOwner);
+                    }
+                }
+            }
+
+            // A grouped guest sits in the folder its owner named, which is not keyed by its own
+            // base name, so the lookup above cannot find it and cleanup would delete a file the
+            // provider still lists. The snapshot remembers where the file went (GitHub #88). Only
+            // the stream's own files are protected: marking the whole shared folder would also keep a
+            // departed owner's file alive forever (codex review).
+            if (groupingHint != null
+                && groupingHint.Movies.TryGetValue(streamId, out var recordedMovie)
+                && !string.IsNullOrEmpty(recordedMovie.FolderName))
+            {
+                string recordedFolder = Path.Combine(movieBasePath, recordedMovie.FolderName);
+                ProtectOwnStrmIn(recordedFolder, streamId, syncedFiles, roleLedger, owners, keepUnattributed: false, recordedGroupOwner);
+
+                // With one stream per label, a stream without a file of its own in this target
+                // folder was dropped for its label here: it is a candidate for that file whether
+                // another stream of this provider holds it or nobody does any more. The second case
+                // is a holder that moved to another label, or whose file cleanup took while the
+                // catalogue was incomplete; without it the label would stay empty until the next
+                // full sync. A file in another target folder says nothing about this one. One that
+                // has a file here is its holder, and its snapshot folder may be stale (final review).
+                bool ownFileHere = streamFolders != null
+                    && streamFolders.TryGetValue(targetFolder, out var onDisk)
+                    && onDisk.ContainsKey(streamId);
+                if (candidate is { } wanted
+                    && !ownFileHere
+                    && FolderIdentity.TryParseTmdbId(recordedMovie.FolderName, out _))
+                {
+                    if (!Directory.Exists(recordedFolder))
+                    {
+                        // Nowhere to wait: the caller sends the stream through the write path.
+                        writeAgain = true;
+                        continue;
+                    }
+
+                    string labelPath = Path.Combine(recordedFolder, BuildMovieStrmFileName(recordedMovie.FolderName, wanted.VersionLabel, provider.RegexRemovalPatterns));
+                    bool free = !File.Exists(labelPath);
+                    if (free || (owners.OwnerOf(ReadStrmUrl(labelPath)) is int holder && holder >= 0 && holder != streamId))
+                    {
+                        roleLedger.RegisterCandidate(labelPath, streamId, wanted.Url);
+                    }
+                }
+                else if (candidate is { } kept
+                    && ownFileHere
+                    && FolderIdentity.TryParseTmdbId(recordedMovie.FolderName, out _)
+                    && Directory.Exists(recordedFolder))
+                {
+                    // The stream's file here is an alternative of a label another stream holds, or
+                    // that cleanup has since emptied, kept by a run that could not read every
+                    // category when the setting was turned on. Any tag it was written under counts. Unchanged, the stream would keep it until a full sync; the write path
+                    // drops it again and removes the file once the label is safely held
+                    // (CodeRabbit on #207).
+                    string labelName = BuildMovieStrmFileName(recordedMovie.FolderName, kept.VersionLabel, provider.RegexRemovalPatterns);
+                    string labelPath = Path.Combine(recordedFolder, labelName);
+                    // Also when the label's file is the stream's own already: a handover gave it
+                    // the label but the alternative could not be removed then. Not when another
+                    // provider holds the label; this provider's file is then a proper alternative.
+                    bool labelOfThisProvider = !File.Exists(labelPath)
+                        || (owners.OwnerOf(ReadStrmUrl(labelPath)) is int labelHolder && labelHolder >= 0);
+                    if (labelOfThisProvider
+                        && OwnAlternativesOfLabel(recordedFolder, labelName, streamId, owners).Count > 0)
+                    {
+                        writeAgain = true;
+                    }
+                }
+            }
+        }
+
+        return writeAgain;
+    }
+
+    /// <summary>
+    /// The categories whose folders an unread item may have copies in: every mapped one in
+    /// Multiple folder mode, else just its own.
+    /// </summary>
+    private static IEnumerable<int> AllMappedCategories(Dictionary<int, List<string>> folderMappings, int categoryId)
+        => folderMappings.Count > 0 ? folderMappings.Keys.Append(categoryId) : [categoryId];
+
+    /// <summary>
+    /// Whether this provider's sync loads and saves a snapshot: for incremental sync, for TMDB
+    /// grouping, or for keeping the items of a category the provider did not list (GitHub #171),
+    /// which only matters while orphan cleanup is on. Also while language label settings are
+    /// filled in: the snapshot records whether files may still carry labels, which the run after
+    /// grouping is turned off needs to replace them (firestaerter3 on #201).
+    /// </summary>
+    private static bool UsesSnapshot(ProviderConfig provider)
+        => provider.EnableIncrementalSync || provider.GroupMoviesByTmdbId || provider.CleanupOrphans
+            || !string.IsNullOrWhiteSpace(provider.VersionLanguageRules) || !string.IsNullOrWhiteSpace(provider.VersionLanguageDefault);
+
+    /// <summary>
+    /// Decides which categories are unread this run, and for those still within the limit keeps
+    /// the files and snapshot entries of the items the previous snapshot recorded under them
+    /// (GitHub #171). Shared by movies and series; the callbacks do the type-specific part.
+    /// </summary>
+    /// <typeparam name="TEntry">MovieSnapshot or SeriesSnapshot.</typeparam>
+    /// <returns>How many items were kept.</returns>
+    private int KeepItemsOfUnreadCategories<TEntry>(
+        string kind,
+        ProviderConfig provider,
+        List<Category> fetchedCategories,
+        ConcurrentDictionary<int, int> categoryItemCounts,
+        ConcurrentDictionary<int, byte> failedCategoryIds,
+        Func<int, bool> inScope,
+        Dictionary<int, TEntry>? previousItems,
+        Func<TEntry, int> categoryOf,
+        Dictionary<int, DateTime>? previousSince,
+        Func<int, bool> collected,
+        Func<int, bool> excluded,
+        ConcurrentDictionary<int, byte> unreadIds,
+        ConcurrentDictionary<int, DateTime> sinceToSave,
+        Action<int, TEntry> keep,
+        Action<int, TEntry> keepCopyInCategory)
+    {
+        previousItems ??= new Dictionary<int, TEntry>();
+        var previousCategoryIds = previousItems.Values.Select(categoryOf).ToHashSet();
+
+        // A category still selected that the provider's category list left out this run is not
+        // read either. One the user deselected is out of scope and cleaned up as before; 0 is
+        // where items without a category are recorded, not a category.
+        var listedIds = fetchedCategories.Select(c => c.CategoryId).ToHashSet();
+        var unlisted = previousCategoryIds.Where(id => id != 0 && inScope(id) && !listedIds.Contains(id));
+        var unread = UnreadCategories.Find(categoryItemCounts, failedCategoryIds.Keys.Concat(unlisted), previousCategoryIds);
+        if (unread.Count == 0)
+        {
+            return 0;
+        }
+
+        var now = DateTime.UtcNow;
+        int kept = 0;
+        foreach (var categoryId in unread)
+        {
+            unreadIds.TryAdd(categoryId, 0);
+            var categoryName = fetchedCategories.FirstOrDefault(c => c.CategoryId == categoryId)?.CategoryName ?? string.Empty;
+
+            // The first unread run starts the clock; later ones keep its time, or the limit below
+            // would never be reached.
+            var since = previousSince != null && previousSince.TryGetValue(categoryId, out var recorded) ? recorded : now;
+
+            var underCategory = previousItems
+                .Where(p => categoryOf(p.Value) == categoryId && !excluded(p.Key))
+                .ToList();
+            var items = underCategory.Where(p => !collected(p.Key)).ToList();
+
+            // Listed under another category this run, so written there, but its copy in this
+            // category's folder (Multiple folder mode) was only wanted through this category.
+            // Keep that copy too; the item itself is already in the new snapshot (codex review).
+            var listedElsewhere = underCategory.Where(p => collected(p.Key)).ToList();
+
+            // A failed category with nothing recorded under it has nothing to keep, and the fetch
+            // already logged its own warning. Starting a clock for it would only produce a
+            // misleading "no longer kept" warning a week later.
+            if (items.Count == 0 && listedElsewhere.Count == 0)
+            {
+                continue;
+            }
+
+            if (UnreadCategories.UnreadTooLong(since, now, provider.FullSyncIntervalDays))
+            {
+                // Long enough to believe the provider really emptied it. Neither the files nor the
+                // since-time are kept, so the items are cleaned up like any other orphan.
+                _logger.LogWarning(
+                    "{Kind} category {CategoryId} ({CategoryName}) has not been read since {Since:u}, longer than the full sync interval of {Days} days. Its {Count} items are no longer kept and are cleaned up as orphans.",
+                    kind,
+                    categoryId,
+                    categoryName,
+                    since,
+                    provider.FullSyncIntervalDays,
+                    items.Count);
+                continue;
+            }
+
+            sinceToSave[categoryId] = since;
+            foreach (var (itemId, entry) in items)
+            {
+                keep(itemId, entry);
+            }
+
+            foreach (var (itemId, entry) in listedElsewhere)
+            {
+                keepCopyInCategory(itemId, entry);
+            }
+
+            kept += items.Count;
+            _logger.LogWarning(
+                "{Kind} category {CategoryId} ({CategoryName}) could not be read or came back empty although it had items before. Keeping its {Count} items from the previous sync; unread since {Since:u}, they are cleaned up after {Days} days.",
+                kind,
+                categoryId,
+                categoryName,
+                items.Count,
+                since,
+                provider.FullSyncIntervalDays);
+        }
+
+        return kept;
+    }
+
+    /// <summary>
+    /// Marks one stream's own STRM files in a folder as still wanted, so orphan cleanup leaves
+    /// them alone while the files of its folder-mates answer for themselves. A file belongs to the
+    /// stream and provider its URL names; one whose URL cannot be read that way (Dispatcharr) is
+    /// judged by its name. Files carrying the stream's own " - id" suffix are recorded as alternatives.
+    /// A file the stream's own account wrote under a provider tag it no longer has (the providers
+    /// before it in the list changed, so its tag moved) is kept and recorded only while the file
+    /// the stream uses now does not exist, the way <see cref="AlternativePath"/> reuses it. Once the
+    /// current file exists, the obsolete one is left out so orphan cleanup removes it.
+    /// </summary>
+    /// <param name="folder">Folder to look in. Missing folders are ignored.</param>
+    /// <param name="streamId">The stream whose files should survive cleanup.</param>
     /// <param name="syncedFiles">The run's set of files that must survive cleanup.</param>
-    private static void ProtectGuestStrmIn(string folder, int streamId, ConcurrentDictionary<string, byte> syncedFiles)
+    /// <param name="ledger">Receives the stream's alternative files.</param>
+    /// <param name="owners">Tells whose stream a file's URL names.</param>
+    /// <param name="keepUnattributed">Whether a file that cannot be attributed to any stream is kept.</param>
+    /// <param name="groupOwner">The owner of the TMDB group the stream was a guest of, or null.</param>
+    private static void ProtectOwnStrmIn(
+        string folder,
+        int streamId,
+        ConcurrentDictionary<string, byte> syncedFiles,
+        MovieRoleLedger ledger,
+        StrmOwnerResolver owners,
+        bool keepUnattributed,
+        int? groupOwner)
     {
         if (!Directory.Exists(folder))
         {
             return;
         }
 
-        string suffix = $" - {streamId}.strm";
+        string legacySuffix = $" - {streamId}.strm";
+        string? taggedSuffix = owners.AlternativeTag is null ? null : $" - {streamId} - {owners.AlternativeTag}.strm";
         foreach (var strmFile in Directory.GetFiles(folder, "*.strm"))
         {
-            if (Path.GetFileName(strmFile).EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            string fileName = Path.GetFileName(strmFile);
+            string? suffix = taggedSuffix is not null && fileName.EndsWith(taggedSuffix, StringComparison.OrdinalIgnoreCase)
+                ? taggedSuffix
+                : (fileName.EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase) ? legacySuffix : null);
+            bool ownSuffix = suffix is not null;
+            int? owner = owners.OwnerOf(ReadStrmUrl(strmFile));
+            bool protect = owner.HasValue ? owner.Value == streamId : (ownSuffix || keepUnattributed);
+            if (!protect)
+            {
+                continue;
+            }
+
+            string? obsoletePrimaryName = suffix is null && owner == streamId
+                ? ObsoleteTaggedPrimaryName(fileName, streamId, owners.AlternativeTag)
+                : null;
+            if (obsoletePrimaryName is not null)
+            {
+                if (ReusesObsoleteStrm(folder, strmFile, obsoletePrimaryName, streamId, owners))
+                {
+                    syncedFiles.TryAdd(strmFile, 0);
+                    ledger.RegisterAlternative(Path.Combine(folder, obsoletePrimaryName), streamId, strmFile, groupOwner, groupOwner.HasValue, processed: false);
+                }
+
+                continue;
+            }
+
+            syncedFiles.TryAdd(strmFile, 0);
+            if (suffix is not null)
+            {
+                ledger.RegisterAlternative(Path.Combine(folder, fileName[..^suffix.Length] + ".strm"), streamId, strmFile, groupOwner, groupOwner.HasValue, processed: false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the other files a stream holds in a folder once its current ones are written: the
+    /// plain name after labels were turned on, the old label after a rule change, the labelled
+    /// name after labels were turned off, and the " - id" alternatives of each. A file is only
+    /// removed when its URL names this stream of this provider, so a Dispatcharr file or another
+    /// stream's file is left to orphan cleanup.
+    /// </summary>
+    /// <param name="movieFolder">The movie's folder.</param>
+    /// <param name="streamId">The stream whose superseded files go.</param>
+    /// <param name="keep">The stream's files written or confirmed this run.</param>
+    /// <param name="claimedPaths">Paths any stream claimed this run; those are never removed.</param>
+    /// <param name="owners">Tells whose stream a file's URL names.</param>
+    /// <param name="removed">Receives each path that was removed.</param>
+    private void RemoveSupersededStrm(
+        string movieFolder,
+        int streamId,
+        List<string> keep,
+        ConcurrentDictionary<string, byte> claimedPaths,
+        StrmOwnerResolver owners,
+        ConcurrentDictionary<string, byte> removed)
+    {
+        if (!Directory.Exists(movieFolder))
+        {
+            return;
+        }
+
+        foreach (var path in Directory.GetFiles(movieFolder, "*.strm"))
+        {
+            if (keep.Contains(path, StringComparer.OrdinalIgnoreCase)
+                || claimedPaths.ContainsKey(path)
+                || owners.OwnerOf(ReadStrmUrl(path)) != streamId)
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(path);
+                removed.TryAdd(path, 0);
+                _logger.LogInformation("Removed {Path}: stream {StreamId} now writes a file with a different name", path, streamId);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not remove {Path}, the earlier file of stream {StreamId}; orphan cleanup handles it", path, streamId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Marks the STRM files in a folder that belong to one stream as still wanted. A file whose
+    /// address names another stream is left to answer for itself; one whose address names no
+    /// stream id at all (a Dispatcharr proxy URL) is kept, since it cannot be told apart.
+    /// </summary>
+    /// <param name="folder">Folder to look in. Missing folders are ignored.</param>
+    /// <param name="streamId">The stream whose files should survive cleanup.</param>
+    /// <param name="syncedFiles">The run's set of files that must survive cleanup.</param>
+    internal static void ProtectOwnStrmFilesIn(string folder, int streamId, ConcurrentDictionary<string, byte> syncedFiles)
+    {
+        if (!Directory.Exists(folder))
+        {
+            return;
+        }
+
+        foreach (var strmFile in Directory.GetFiles(folder, "*.strm"))
+        {
+            // A grouped guest's file is named "... - {streamId}.strm", whatever its URL looks like,
+            // so that name settles whose file it is even for a Dispatcharr URL (CodeRabbit).
+            // The folder's own plain file is never a guest, even when its title ends in " - 2049".
+            var guest = string.Equals(Path.GetFileNameWithoutExtension(strmFile), Path.GetFileName(folder), StringComparison.OrdinalIgnoreCase)
+                ? null
+                : GuestStreamIdInFileName(strmFile);
+            var named = guest ?? StreamIdInStrmUrl(ReadStrmUrl(strmFile));
+            if (named is null || named == streamId)
             {
                 syncedFiles.TryAdd(strmFile, 0);
             }
@@ -4094,20 +5309,349 @@ public partial class StrmSyncService
     }
 
     /// <summary>
-    /// Marks every STRM in a folder as still wanted, so orphan cleanup leaves it alone.
+    /// The stream id a grouped guest's file name ends in (<c>… - 123.strm</c>), or null.
     /// </summary>
-    /// <param name="folder">Folder to protect. Missing folders are ignored.</param>
-    /// <param name="syncedFiles">The run's set of files that must survive cleanup.</param>
-    private static void ProtectStrmFilesIn(string folder, ConcurrentDictionary<string, byte> syncedFiles)
+    /// <param name="path">The STRM file path.</param>
+    /// <returns>The stream id, or null for any other name.</returns>
+    internal static int? GuestStreamIdInFileName(string path)
     {
-        if (!Directory.Exists(folder))
+        var name = Path.GetFileNameWithoutExtension(path);
+        var dash = name.LastIndexOf(" - ", StringComparison.Ordinal);
+        return dash >= 0 && int.TryParse(name[(dash + 3)..], NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+    }
+
+    /// <summary>
+    /// The stream id an Xtream movie or episode URL ends in (<c>…/123.mkv</c>), or null.
+    /// </summary>
+    /// <param name="url">The URL read from a STRM file.</param>
+    /// <returns>The stream id, or null when the URL does not end in one.</returns>
+    internal static int? StreamIdInStrmUrl(string? url)
+    {
+        if (string.IsNullOrEmpty(url))
+        {
+            return null;
+        }
+
+        var path = url.Split('?', '#')[0];
+        var last = path[(path.LastIndexOf('/') + 1)..];
+        var dot = last.IndexOf('.', StringComparison.Ordinal);
+        var digits = dot > 0 ? last[..dot] : last;
+        return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+    }
+
+    /// <summary>
+    /// The file name a stream uses when another stream holds the primary: the primary's name with
+    /// the stream id before the extension, followed by the provider tag when there is one.
+    /// </summary>
+    /// <param name="primaryFileName">The name the primary file has or would have.</param>
+    /// <param name="streamId">The stream the alternative belongs to.</param>
+    /// <param name="providerTag">Tag of a provider that shares its library path, or null.</param>
+    /// <returns>The alternative's file name.</returns>
+    internal static string AlternativeFileName(string primaryFileName, int streamId, string? providerTag = null)
+        => $"{Path.GetFileNameWithoutExtension(primaryFileName)} - {streamId}{(providerTag is null ? string.Empty : $" - {providerTag}")}{Path.GetExtension(primaryFileName)}";
+
+    /// <summary>
+    /// Where a stream's alternative file goes. A provider that shares its library path tags its
+    /// names, but an untagged file this provider's stream already wrote there (named before tags
+    /// existed) is kept as it is, so the file is not renamed and Jellyfin does not see a new item.
+    /// </summary>
+    /// <param name="movieFolder">The movie's folder.</param>
+    /// <param name="primaryFileName">The name the primary file has or would have.</param>
+    /// <param name="streamId">The stream the alternative belongs to.</param>
+    /// <param name="owners">Tells whose stream a file's URL names and which tag the provider uses.</param>
+    /// <returns>
+    /// The path of the alternative file, or null when the file already at the stream's name is
+    /// another stream's (for instance a tag this provider inherited from one that left). The caller
+    /// must not write then. A file left under a tag the provider no longer has is reused while the
+    /// current name is free, so the next sync does not write a second file beside it.
+    /// </returns>
+    private static string? AlternativePath(string movieFolder, string primaryFileName, int streamId, StrmOwnerResolver owners)
+    {
+        string tagged = Path.Combine(movieFolder, AlternativeFileName(primaryFileName, streamId, owners.AlternativeTag));
+        if (File.Exists(tagged))
+        {
+            return StrmBelongsToOtherStream(tagged, streamId, owners) ? null : tagged;
+        }
+
+        return OwnedLegacyAlternative(movieFolder, primaryFileName, streamId, owners)
+            ?? FindObsoleteTaggedStrm(movieFolder, primaryFileName, streamId, owners)
+            ?? tagged;
+    }
+
+    /// <summary>
+    /// The alternative files of a label that are this stream's own: under the provider's current
+    /// tag, untagged from before tags, or under a tag the provider no longer has. Ownership is read
+    /// from each file's URL.
+    /// </summary>
+    /// <param name="movieFolder">The movie's folder.</param>
+    /// <param name="primaryFileName">The label's file name.</param>
+    /// <param name="streamId">The stream.</param>
+    /// <param name="owners">Tells whose stream a file's URL names and which tag the provider uses.</param>
+    /// <returns>The paths, possibly none.</returns>
+    private static List<string> OwnAlternativesOfLabel(string movieFolder, string primaryFileName, int streamId, StrmOwnerResolver owners)
+    {
+        var found = new List<string>();
+        if (!Directory.Exists(movieFolder))
+        {
+            return found;
+        }
+
+        foreach (var file in Directory.GetFiles(movieFolder, "*.strm"))
+        {
+            string name = Path.GetFileName(file);
+            bool alternativeName = string.Equals(name, AlternativeFileName(primaryFileName, streamId), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, AlternativeFileName(primaryFileName, streamId, owners.AlternativeTag), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ObsoleteTaggedPrimaryName(name, streamId, owners.AlternativeTag), primaryFileName, StringComparison.OrdinalIgnoreCase);
+            if (alternativeName && owners.OwnerOf(ReadStrmUrl(file)) == streamId)
+            {
+                found.Add(file);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// The untagged alternative file this stream wrote before its provider got a tag, when it is
+    /// still there and its URL is the stream's own.
+    /// </summary>
+    /// <param name="movieFolder">The movie's folder.</param>
+    /// <param name="primaryFileName">The name the primary file has or would have.</param>
+    /// <param name="streamId">The stream the alternative belongs to.</param>
+    /// <param name="owners">Tells whose stream a file's URL names and which tag the provider uses.</param>
+    /// <returns>The file's path, or null when there is none, or the provider has no tag.</returns>
+    private static string? OwnedLegacyAlternative(string movieFolder, string primaryFileName, int streamId, StrmOwnerResolver owners)
+    {
+        if (owners.AlternativeTag is null)
+        {
+            return null;
+        }
+
+        string legacy = Path.Combine(movieFolder, AlternativeFileName(primaryFileName, streamId));
+        return File.Exists(legacy) && owners.OwnerOf(ReadStrmUrl(legacy)) == streamId ? legacy : null;
+    }
+
+    /// <summary>
+    /// A file of this stream and account carrying a provider tag the provider no longer has. Tags
+    /// follow a provider's position among those sharing its path, so removing one moves the others
+    /// up and leaves their files under the old tag. Ownership is read from the URL, so a file that
+    /// is another provider's is never returned, whatever its name says.
+    /// </summary>
+    /// <param name="movieFolder">The movie's folder.</param>
+    /// <param name="primaryFileName">The name the primary file has or would have.</param>
+    /// <param name="streamId">The stream the alternative belongs to.</param>
+    /// <param name="owners">Tells whose stream a file's URL names and which tag the provider uses.</param>
+    /// <returns>The path of the file, the first by name when there are several, or null.</returns>
+    private static string? FindObsoleteTaggedStrm(string movieFolder, string primaryFileName, int streamId, StrmOwnerResolver owners)
+    {
+        if (!Directory.Exists(movieFolder))
+        {
+            return null;
+        }
+
+        return Directory.GetFiles(movieFolder, "*.strm")
+            .Where(f => string.Equals(ObsoleteTaggedPrimaryName(Path.GetFileName(f), streamId, owners.AlternativeTag), primaryFileName, StringComparison.OrdinalIgnoreCase)
+                        && owners.OwnerOf(ReadStrmUrl(f)) == streamId)
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// The primary file name an alternative named <c>&lt;name&gt; - &lt;stream id&gt; - p&lt;n&gt;.strm</c>
+    /// belongs to, when its tag is not the one the provider uses now.
+    /// </summary>
+    /// <param name="fileName">A STRM file name.</param>
+    /// <param name="streamId">The stream the alternative should belong to.</param>
+    /// <param name="currentTag">The tag the provider uses now, or null.</param>
+    /// <returns>The primary's file name, or null when the name is not a tagged alternative of the stream or carries the current tag.</returns>
+    internal static string? ObsoleteTaggedPrimaryName(string fileName, int streamId, string? currentTag)
+    {
+        const string Extension = ".strm";
+        if (!fileName.EndsWith(Extension, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string body = fileName[..^Extension.Length];
+        int tagStart = body.LastIndexOf(" - p", StringComparison.OrdinalIgnoreCase);
+        if (tagStart < 0)
+        {
+            return null;
+        }
+
+        string tag = body[(tagStart + 3)..];
+        if (tag.Length < 2
+            || tag.AsSpan(1).ContainsAnyExceptInRange('0', '9')
+            || string.Equals(tag, currentTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string idPart = $" - {streamId}";
+        string head = body[..tagStart];
+        return head.Length > idPart.Length && head.EndsWith(idPart, StringComparison.OrdinalIgnoreCase)
+            ? head[..^idPart.Length] + Extension
+            : null;
+    }
+
+    /// <summary>
+    /// Whether an obsolete tagged file is the one <see cref="AlternativePath"/> would reuse: the
+    /// stream has no file under its current name, no untagged file of its own, and this is the
+    /// first obsolete file by name.
+    /// </summary>
+    /// <param name="folder">The movie's folder.</param>
+    /// <param name="strmFile">The obsolete file.</param>
+    /// <param name="primaryFileName">The name the primary file has or would have.</param>
+    /// <param name="streamId">The stream the alternative belongs to.</param>
+    /// <param name="owners">Tells whose stream a file's URL names and which tag the provider uses.</param>
+    /// <returns>True when the file should be kept and recorded as the stream's alternative.</returns>
+    private static bool ReusesObsoleteStrm(string folder, string strmFile, string primaryFileName, int streamId, StrmOwnerResolver owners)
+        => !File.Exists(Path.Combine(folder, AlternativeFileName(primaryFileName, streamId, owners.AlternativeTag)))
+           && OwnedLegacyAlternative(folder, primaryFileName, streamId, owners) is null
+           && string.Equals(FindObsoleteTaggedStrm(folder, primaryFileName, streamId, owners), strmFile, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The configured providers that write to the same library folder as this one, in
+    /// configuration order. Enabled or not, so switching a provider off renames nothing.
+    /// </summary>
+    /// <param name="providers">All configured providers.</param>
+    /// <param name="provider">The provider asking.</param>
+    /// <returns>The providers sharing its folder, itself included; empty for a blank path.</returns>
+    internal static List<ProviderConfig> SharingProviders(IEnumerable<ProviderConfig> providers, ProviderConfig provider)
+    {
+        string path = provider.EffectiveLibraryPath;
+        return path.Length == 0
+            ? new List<ProviderConfig>()
+            : providers.Where(p => string.Equals(p.EffectiveLibraryPath, path, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
+    /// <summary>
+    /// The tag a provider puts in its alternative file names so they cannot meet another
+    /// provider's on a shared library path: "p2" for the second provider of the path, "p3" for the
+    /// third. The first provider and providers alone on their path get none, so their names are the
+    /// ones every earlier version wrote.
+    /// </summary>
+    /// <param name="providers">All configured providers.</param>
+    /// <param name="provider">The provider asking.</param>
+    /// <returns>The tag, or null.</returns>
+    internal static string? AlternativeTag(IEnumerable<ProviderConfig> providers, ProviderConfig provider)
+    {
+        var sharing = SharingProviders(providers, provider);
+        int position = sharing.FindIndex(p => ReferenceEquals(p, provider));
+        if (position < 0)
+        {
+            position = sharing.FindIndex(p => string.Equals(p.BaseUrl, provider.BaseUrl, StringComparison.Ordinal)
+                && string.Equals(p.Username, provider.Username, StringComparison.Ordinal));
+        }
+
+        return sharing.Count > 1 && position > 0 ? $"p{position + 1}" : null;
+    }
+
+    /// <summary>
+    /// The stream id an Xtream movie URL (<c>.../movie/user/pass/123.mp4</c>) points at. Null for
+    /// anything else, Dispatcharr URLs included, since those carry a provider's id.
+    /// </summary>
+    /// <param name="url">URL read from a STRM file, may be null.</param>
+    /// <returns>The stream id, or null when the URL does not name one.</returns>
+    internal static int? ParseMovieStreamId(string? url)
+    {
+        if (string.IsNullOrEmpty(url))
+        {
+            return null;
+        }
+
+        int cut = url.IndexOfAny(['?', '#']);
+        string path = cut >= 0 ? url[..cut] : url;
+        if (!path.Contains("/movie/", StringComparison.Ordinal) || path.Contains("/proxy/vod/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string last = path[(path.LastIndexOf('/') + 1)..];
+        int dot = last.LastIndexOf('.');
+        if (dot > 0)
+        {
+            last = last[..dot];
+        }
+
+        return int.TryParse(last, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int id) ? id : null;
+    }
+
+    /// <summary>
+    /// The stream the file at this path names, when it is on disk and names a stream other than
+    /// the one asking. A file whose URL names no stream (Dispatcharr, unreadable) names none.
+    /// </summary>
+    /// <param name="path">Path of the primary or alternative file.</param>
+    /// <param name="streamId">The stream asking.</param>
+    /// <param name="owners">Tells whose stream a file's URL names.</param>
+    /// <returns>The other stream's id, <see cref="StrmOwnerResolver.OtherProvider"/> for another provider's file, or null.</returns>
+    private static int? StrmOwnerOnDisk(string path, int streamId, StrmOwnerResolver owners)
+        => File.Exists(path)
+           && owners.OwnerOf(ReadStrmUrl(path)) is int owner
+           && owner != streamId
+            ? owner
+            : null;
+
+    // The Xtream URL a movie STRM holds, with mp4 when the provider names no container.
+    private static string MovieStreamUrl(ConnectionInfo connectionInfo, int streamId, string? extension)
+        => $"{connectionInfo.BaseUrl}/movie/{connectionInfo.UserName}/{connectionInfo.Password}/{streamId}.{(string.IsNullOrEmpty(extension) ? "mp4" : extension)}";
+
+    /// <summary>
+    /// Whether the file at this path is on disk and demonstrably another stream's. A file whose
+    /// URL names no stream (Dispatcharr, unreadable) is not.
+    /// </summary>
+    /// <param name="path">Path of the primary or alternative file.</param>
+    /// <param name="streamId">The stream asking.</param>
+    /// <param name="owners">Tells whose stream a file's URL names.</param>
+    /// <returns>True when the file's URL names a different stream, or another provider's.</returns>
+    private static bool StrmBelongsToOtherStream(string path, int streamId, StrmOwnerResolver owners)
+        => StrmOwnerOnDisk(path, streamId, owners) is not null;
+
+    /// <summary>
+    /// Builds the resolver that tells which stream and provider a STRM file's URL belongs to.
+    /// Stream ids repeat across providers, so on a library path several providers write to, a file
+    /// only counts as the provider's own when its URL points at the provider's server.
+    /// </summary>
+    /// <param name="provider">The provider syncing.</param>
+    /// <returns>The resolver.</returns>
+    private static StrmOwnerResolver CreateOwnerResolver(ProviderConfig provider)
+    {
+        var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var providers = Plugin.Instance.Configuration.Providers;
+        return new StrmOwnerResolver(
+            connectionInfo.BaseUrl,
+            SharingProviders(providers, provider).Count > 1,
+            AlternativeTag(providers, provider),
+            connectionInfo.UserName);
+    }
+
+    /// <summary>
+    /// After a TMDB group's owner was replaced by a promoted guest, records the new owner for every
+    /// member of the group, so the next run does not take the promoted file for a guest again.
+    /// </summary>
+    /// <param name="newOwnerId">The promoted stream.</param>
+    /// <param name="allMovies">Movies collected this run.</param>
+    /// <param name="identities">Identities resolved during this run; updated.</param>
+    /// <param name="previousSnapshot">Snapshot from the previous run, may be null.</param>
+    private static void ReassignGroupOwner(
+        int newOwnerId,
+        ConcurrentBag<StreamInfo> allMovies,
+        ConcurrentDictionary<int, ItemIdentity> identities,
+        ContentSnapshot? previousSnapshot)
+    {
+        var current = EffectiveMovieIdentity(identities, previousSnapshot, newOwnerId);
+        if (current.GroupOwnerStreamId is not int oldOwner || oldOwner == newOwnerId)
         {
             return;
         }
 
-        foreach (var strmFile in Directory.GetFiles(folder, "*.strm"))
+        foreach (int memberId in allMovies.Select(m => m.StreamId).Distinct())
         {
-            syncedFiles.TryAdd(strmFile, 0);
+            var member = EffectiveMovieIdentity(identities, previousSnapshot, memberId);
+            if (member.GroupOwnerStreamId == oldOwner)
+            {
+                identities[memberId] = new ItemIdentity(member.FolderName, member.TmdbId, null, member.Source, newOwnerId);
+            }
         }
     }
 
@@ -4165,6 +5709,35 @@ public partial class StrmSyncService
     }
 
     /// <summary>
+    /// Episode numbers to record for a series in the new snapshot, under the same rule as
+    /// <see cref="EffectiveEpisodeCount"/>: fetched this run wins, a skipped series keeps the earlier
+    /// record while its last_modified is unchanged, and anything else records nothing.
+    /// </summary>
+    /// <param name="seriesInfo">Series info fetched during this run.</param>
+    /// <param name="previousSnapshot">Snapshot from the previous run, may be null.</param>
+    /// <param name="series">Series to look up.</param>
+    /// <returns>The encoded numbers, or null when they are not known.</returns>
+    internal static string? EffectiveEpisodeNumbers(
+        ConcurrentDictionary<int, SeriesStreamInfo> seriesInfo,
+        ContentSnapshot? previousSnapshot,
+        Series series)
+    {
+        if (seriesInfo.TryGetValue(series.SeriesId, out var info))
+        {
+            return EpisodeNumberSet.Encode(info);
+        }
+
+        if (previousSnapshot != null &&
+            previousSnapshot.Series.TryGetValue(series.SeriesId, out var earlier) &&
+            Math.Abs((series.LastModified.GetValueOrDefault() - earlier.LastModified).TotalSeconds) < 1)
+        {
+            return earlier.EpisodeNumbers;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Episode count to record for a series in the new snapshot. A series smart-skipped this run
     /// has no fetched info, so it keeps the previous count while its last_modified is unchanged.
     /// Recording 0 instead makes the next sync fetch every skipped series again. A series that was
@@ -4173,15 +5746,17 @@ public partial class StrmSyncService
     /// <param name="seriesInfo">Series info fetched during this run.</param>
     /// <param name="previousSnapshot">Snapshot from the previous run, may be null.</param>
     /// <param name="series">Series to look up.</param>
-    /// <returns>The episode count, or 0 when it is not known.</returns>
+    /// <param name="provider">The provider, whose file name settings decide which episodes share a file.</param>
+    /// <returns>The number of episode files, or 0 when it is not known.</returns>
     internal static int EffectiveEpisodeCount(
         ConcurrentDictionary<int, SeriesStreamInfo> seriesInfo,
         ContentSnapshot? previousSnapshot,
-        Series series)
+        Series series,
+        ProviderConfig provider)
     {
         if (seriesInfo.TryGetValue(series.SeriesId, out var info))
         {
-            return info.Episodes?.Values.Sum(eps => eps.Count) ?? 0;
+            return CountEpisodeFiles(SanitizeFileName(series.Name, provider.CustomTitleRemoveTerms), info, provider);
         }
 
         if (previousSnapshot != null &&
@@ -4342,7 +5917,7 @@ public partial class StrmSyncService
         {
             try
             {
-                File.Delete(Path.Combine(directory, sidecar));
+                DeleteSidecar(Path.Combine(directory, sidecar));
             }
             catch (IOException)
             {
@@ -4352,6 +5927,22 @@ public partial class StrmSyncService
             {
                 // Same.
             }
+        }
+    }
+
+    /// <summary>
+    /// Deletes a file; an NFO under its lock, so a genre rewrite busy with it cannot put it back.
+    /// </summary>
+    /// <param name="path">The file.</param>
+    internal static void DeleteSidecar(string path)
+    {
+        if (path.EndsWith(".nfo", StringComparison.OrdinalIgnoreCase))
+        {
+            NfoFileLock.Run(path, () => File.Delete(path), CancellationToken.None);
+        }
+        else
+        {
+            File.Delete(path);
         }
     }
 
@@ -4377,7 +5968,7 @@ public partial class StrmSyncService
             {
                 if (IsFolderSidecarWrittenBySync(Path.GetFileName(file), Path.GetFileName(directory)))
                 {
-                    File.Delete(file);
+                    DeleteSidecar(file);
                 }
             }
         }
@@ -4449,7 +6040,9 @@ public partial class StrmSyncService
     /// Reads the URL from a STRM file, without trailing whitespace. Null when the file cannot be
     /// read or is empty.
     /// </summary>
-    private static string? ReadStrmUrl(string path)
+    /// <param name="path">The STRM file.</param>
+    /// <returns>The URL, or null.</returns>
+    internal static string? ReadStrmUrl(string path)
     {
         try
         {
@@ -4787,6 +6380,12 @@ public partial class StrmSyncService
     [GeneratedRegex(@"^[\|\┃]\s*[A-Z]{2,3}\s*[\|\┃]\s*", RegexOptions.IgnoreCase)]
     private static partial Regex PrefixLanguageTagPattern();
 
+    // Matches a dash-style language prefix like "EN - " or "NL - " at start of name (GitHub #185).
+    // Case-sensitive and limited to language codes, so a title such as "AI - Artificial
+    // Intelligence" or "Up - ..." keeps its first word.
+    [GeneratedRegex(@"^(?:EN|NL|DE|FR|ES|IT|PT|TR|AR|PL|RU|UK|US|SE|DK|NO|FI|BE)\s+-\s+")]
+    private static partial Regex PrefixLanguageDashPattern();
+
     // Matches language tags like "| UK |", "┃US┃", "[EN]", "| DE |", "| FR |", etc.
     [GeneratedRegex(@"[\|\┃\[]\s*[A-Z]{2,3}\s*[\|\┃\]]", RegexOptions.IgnoreCase)]
     private static partial Regex LanguageTagPattern();
@@ -4806,6 +6405,16 @@ public partial class StrmSyncService
     // Matches quality tags like "4K", "UHD", "1080p", "720p", "480p", "HDR", "HDR10", "SDR", "2160p", etc.
     [GeneratedRegex(@"\b(?:4K|UHD|2160p|1080[pi]|720p|480p|576p|HDR10\+?|HDR|SDR|FHD|HD|SD)\b", RegexOptions.IgnoreCase)]
     private static partial Regex QualityTagPattern();
+
+    // A 3D or side-by-side tag at the start of a title: "3D Spider-Man", "SBS - Avatar" (GitHub #186).
+    [GeneratedRegex(@"^[\s_]*(?<tag>3D|H-?SBS|Half[- _]SBS|SBS)(?![A-Za-z0-9])[\s_]*[-:|]?[\s_]*", RegexOptions.IgnoreCase)]
+    private static partial Regex StereoPrefixPattern();
+
+    // A side-by-side tag anywhere, or 3D in brackets: "Avatar HSBS", "Avatar [3D]". A bare 3D at the
+    // end is left alone, because it is usually part of the title ("Jackass 3D").
+    // Underscores count as separators too ("Avatar_HSBS"), but a tag inside a word does not.
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?<tag>H-?SBS|Half[- _]SBS|SBS)(?![A-Za-z0-9])|[\[\(]\s*(?<tag>3D)\s*[\]\)]", RegexOptions.IgnoreCase)]
+    private static partial Regex StereoTagPattern();
 
     // Matches source tags like "BluRay", "BRRip", "WEBRip", "WEB-DL", "HDTV", "DVDRip", "REMUX", etc.
     [GeneratedRegex(@"\b(?:Blu-?Ray|BRRip|BDRip|WEB-?(?:Rip|DL)?|HDTV|DVDRip|DVD|REMUX|CAM|TS|HC|PROPER|REPACK)\b", RegexOptions.IgnoreCase)]
@@ -4827,6 +6436,47 @@ public partial class StrmSyncService
     // Matches empty brackets left after tag stripping, e.g., "[]" or "()"
     [GeneratedRegex(@"\[\s*\]|\(\s*\)")]
     private static partial Regex EmptyBracketsPattern();
+
+    /// <summary>
+    /// Clears what the incremental filter and the series smart skip compare, so the next run that
+    /// lists the item rewrites its files. Used on entries carried over after a login change.
+    /// </summary>
+    /// <param name="condition">Whether to clear them.</param>
+    /// <param name="entry">The carried entry; changed in place.</param>
+    /// <returns>The entry.</returns>
+    private static MovieSnapshot MarkRewriteIf(bool condition, MovieSnapshot entry)
+    {
+        if (condition)
+        {
+            entry.Checksum = string.Empty;
+        }
+
+        return entry;
+    }
+
+    /// <inheritdoc cref="MarkRewriteIf(bool, MovieSnapshot)"/>
+    private static SeriesSnapshot MarkRewriteIf(bool condition, SeriesSnapshot entry)
+    {
+        if (condition)
+        {
+            entry.Checksum = string.Empty;
+            entry.EpisodeCount = 0;
+        }
+
+        return entry;
+    }
+
+    /// <summary>
+    /// Whether the provider login differs from the one the snapshot was written with. A snapshot
+    /// from before the login was recorded says nothing, so it counts as unchanged rather than
+    /// sending every existing library through a full re-read on upgrade.
+    /// </summary>
+    /// <param name="provider">The provider configuration.</param>
+    /// <param name="snapshot">The previous snapshot, if any.</param>
+    /// <returns>True when a recorded login differs from the configured one.</returns>
+    internal static bool LoginChanged(ProviderConfig provider, ContentSnapshot? snapshot)
+        => snapshot?.LoginFingerprint is { Length: > 0 } recorded
+            && !string.Equals(recorded, SnapshotService.CalculateLoginFingerprint(provider), StringComparison.Ordinal);
 
     /// <summary>
     /// Whether this provider's series STRMs may still carry the episode ids that versions before
@@ -4853,6 +6503,22 @@ public partial class StrmSyncService
     internal static bool SeriesIdsFromXtreamApiAfterRun(bool syncedSeries, ContentSnapshot? previous)
         => syncedSeries || (previous?.SeriesIdsFromXtreamApi ?? false);
 
+    /// <summary>
+    /// Decides <see cref="ContentSnapshot.MovieLanguageLabelsWritten"/> for the snapshot a run saves.
+    /// True while labels apply. After they stop applying it stays true until a run has rewritten
+    /// every movie file: a full run that synced movies, listed every selected category without a
+    /// fetch failure, and failed no movie. A run that skipped some files (movie sync off,
+    /// incremental, a category that failed to fetch, a failed movie, an unread category) leaves
+    /// them with their labels, and the run that later rewrites them still has to remove the
+    /// labelled names.
+    /// </summary>
+    /// <param name="labelsApplyNow">Whether labels apply in this run's settings.</param>
+    /// <param name="previous">The snapshot the previous run saved, if any.</param>
+    /// <param name="everyMovieRewritten">Whether this run wrote every movie file.</param>
+    /// <returns>The value to store.</returns>
+    internal static bool MovieLanguageLabelsWrittenAfterRun(bool labelsApplyNow, ContentSnapshot? previous, bool everyMovieRewritten)
+        => labelsApplyNow || (previous?.MovieLanguageLabelsWritten == true && !everyMovieRewritten);
+
     private async Task SaveSnapshotAsync(
         ProviderConfig provider,
         string providerKey,
@@ -4862,7 +6528,9 @@ public partial class StrmSyncService
         ConcurrentDictionary<int, ItemIdentity> movieIdentities,
         ConcurrentDictionary<int, ItemIdentity> seriesIdentities,
         ContentSnapshot? carryForwardFrom,
+        UnreadCategories unread,
         IReadOnlyList<FailedItem> failedItems,
+        bool wasIncremental,
         CancellationToken cancellationToken)
     {
         try
@@ -4877,8 +6545,32 @@ public partial class StrmSyncService
             {
                 ProviderUrl = provider.BaseUrl,
                 ConfigFingerprint = SnapshotService.CalculateConfigFingerprint(provider, Plugin.Instance.Configuration.EnableMetadataLookup),
+                LoginFingerprint = SnapshotService.CalculateLoginFingerprint(provider),
                 SeriesIdsFromXtreamApi = SeriesIdsFromXtreamApiAfterRun(provider.SyncSeries, carryForwardFrom),
+                MovieLanguageLabelsWritten = MovieLanguageLabelsWrittenAfterRun(
+                    VersionLanguageLabeler.LabelsApply(
+                        provider.GroupMoviesByTmdbId,
+                        VersionLanguageLabeler.ParseRules(provider.VersionLanguageRules),
+                        provider.VersionLanguageDefault),
+                    carryForwardFrom,
+                    everyMovieRewritten: provider.SyncMovies && !wasIncremental && unread.MovieListingComplete && failedMovieIds.Count == 0 && unread.KeptMovies.IsEmpty),
             };
+
+            // Entries carried over below were not written this run. After a login change their
+            // files still hold the old login, while the snapshot now records the new one, so no
+            // later run would see a reason to rewrite them. They go in without a checksum (and a
+            // series without an episode count), which makes the next run that lists them treat
+            // them as changed and rewrite their files (CodeRabbit on #190).
+            bool carriedFilesHoldOldLogin = LoginChanged(provider, carryForwardFrom);
+
+            // The same for the config fingerprint: it covers the folder, category and language
+            // settings, each of which names files. Changed while a sync was off, the carried files
+            // keep names the new settings would not produce, and this snapshot already records the
+            // new fingerprint, so the run that turns the sync back on would stay incremental and
+            // skip them as unchanged (CodeRabbit).
+            bool carriedFilesHoldOldConfig = carryForwardFrom?.ConfigFingerprint is { Length: > 0 } recordedConfig
+                && !string.Equals(recordedConfig, snapshot.ConfigFingerprint, StringComparison.Ordinal);
+            bool carriedFilesNeedRewrite = carriedFilesHoldOldLogin || carriedFilesHoldOldConfig;
 
             // Movies were not synced this run, so allMovies is empty and rebuilding from it would
             // drop every identity the previous run recorded, taking the grouping map with it.
@@ -4886,16 +6578,20 @@ public partial class StrmSyncService
             {
                 foreach (var carried in carryForwardFrom.Movies)
                 {
-                    snapshot.Movies[carried.Key] = carried.Value;
+                    snapshot.Movies[carried.Key] = MarkRewriteIf(carriedFilesNeedRewrite, carried.Value);
                 }
+
+                snapshot.UnreadMovieCategoriesSince = new Dictionary<int, DateTime>(carryForwardFrom.UnreadMovieCategoriesSince);
             }
 
             if (!provider.SyncSeries && carryForwardFrom != null)
             {
                 foreach (var carried in carryForwardFrom.Series)
                 {
-                    snapshot.Series[carried.Key] = carried.Value;
+                    snapshot.Series[carried.Key] = MarkRewriteIf(carriedFilesNeedRewrite, carried.Value);
                 }
+
+                snapshot.UnreadSeriesCategoriesSince = new Dictionary<int, DateTime>(carryForwardFrom.UnreadSeriesCategoriesSince);
             }
 
             // Build movie snapshots
@@ -4935,7 +6631,8 @@ public partial class StrmSyncService
             {
                 if (processedSeriesIds.Add(series.SeriesId) && !failedSeriesIds.Contains(series.SeriesId))
                 {
-                    var episodeCount = EffectiveEpisodeCount(seriesInfoDict, carryForwardFrom, series);
+                    var episodeCount = EffectiveEpisodeCount(seriesInfoDict, carryForwardFrom, series, provider);
+                    var episodeNumbers = EffectiveEpisodeNumbers(seriesInfoDict, carryForwardFrom, series);
                     var seriesIdentity = EffectiveSeriesIdentity(seriesIdentities, carryForwardFrom, series.SeriesId);
                     snapshot.Series[series.SeriesId] = new SeriesSnapshot
                     {
@@ -4944,6 +6641,7 @@ public partial class StrmSyncService
                         Cover = series.Cover,
                         CategoryId = series.CategoryId ?? 0,
                         EpisodeCount = episodeCount,
+                        EpisodeNumbers = episodeNumbers,
                         LastModified = series.LastModified.GetValueOrDefault(),
                         Checksum = SnapshotService.CalculateChecksum(series, episodeCount),
 
@@ -4954,6 +6652,29 @@ public partial class StrmSyncService
                         IdSource = seriesIdentity.Source
                     };
                 }
+            }
+
+            // Items kept because their category was unread were not listed this run, so the loops
+            // above did not see them. Their previous entries go in unchanged: they are what tells
+            // the next run that the category had items (GitHub #171).
+            foreach (var (streamId, kept) in unread.KeptMovies)
+            {
+                snapshot.Movies.TryAdd(streamId, MarkRewriteIf(carriedFilesNeedRewrite, kept));
+            }
+
+            foreach (var (seriesId, kept) in unread.KeptSeries)
+            {
+                snapshot.Series.TryAdd(seriesId, MarkRewriteIf(carriedFilesNeedRewrite, kept));
+            }
+
+            if (provider.SyncMovies)
+            {
+                snapshot.UnreadMovieCategoriesSince = new Dictionary<int, DateTime>(unread.MovieCategoriesSince);
+            }
+
+            if (provider.SyncSeries)
+            {
+                snapshot.UnreadSeriesCategoriesSince = new Dictionary<int, DateTime>(unread.SeriesCategoriesSince);
             }
 
             snapshot.Metadata = new SnapshotMetadata
@@ -5251,6 +6972,13 @@ public class SyncResult
     public int MovieNameCollisions { get; set; }
 
     /// <summary>
+    /// Gets or sets the number of movie STRM files not written because another stream of the same
+    /// film holds their version label, with <see cref="ProviderConfig.OneStreamPerVersionLabel"/> on.
+    /// One per stream, or one per category folder in Multiple folder mode.
+    /// </summary>
+    public int MovieVersionsDropped { get; set; }
+
+    /// <summary>
     /// Gets or sets the number of movies left out of this run because the provider did not
     /// return their info while the title search matched a TMDB group another stream's provider
     /// had confirmed. Writing them would split the group permanently, so the next sync retries
@@ -5381,6 +7109,18 @@ public class SyncResult
     /// rest can be told apart from one that went around the threshold for no reason.
     /// </summary>
     public int OrphansRelocated { get; set; }
+
+    /// <summary>
+    /// Gets or sets the number of movies kept on disk although this run did not list them, because
+    /// their category failed to load or came back empty while it had items before (GitHub #171).
+    /// </summary>
+    public int MoviesKeptForUnreadCategories { get; set; }
+
+    /// <summary>
+    /// Gets or sets the number of series kept for the same reason as
+    /// <see cref="MoviesKeptForUnreadCategories"/>.
+    /// </summary>
+    public int SeriesKeptForUnreadCategories { get; set; }
 
     /// <summary>
     /// Gets or sets the number of existing movie STRM files that <see cref="MovieOrphansSkipped"/>

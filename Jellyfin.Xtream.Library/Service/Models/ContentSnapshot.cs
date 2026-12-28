@@ -41,6 +41,23 @@ public class ContentSnapshot
     public bool SeriesIdsFromXtreamApi { get; set; }
 
     /// <summary>
+    /// Gets or sets a hash of the provider login (username and password) this snapshot was written
+    /// with. The STRM URLs carry that login, and neither the incremental filter nor series smart
+    /// skip looks at it, so a changed login would otherwise leave every file on the old one. Null in
+    /// snapshots from before it was recorded, which compare as unchanged.
+    /// </summary>
+    public string? LoginFingerprint { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether movie files on disk may still carry language labels.
+    /// Set while labels apply (TMDB grouping on and a rule or default set), and kept after they stop
+    /// applying until a complete full movie run has written every file without them. While it is
+    /// set, a stream's files under an earlier name are removed when the current one is written;
+    /// otherwise a sync only deletes through orphan cleanup. False in older snapshots.
+    /// </summary>
+    public bool MovieLanguageLabelsWritten { get; set; }
+
+    /// <summary>
     /// Gets or sets all movies indexed by StreamId.
     /// </summary>
     public Dictionary<int, MovieSnapshot> Movies { get; set; } = new();
@@ -49,6 +66,19 @@ public class ContentSnapshot
     /// Gets or sets all series indexed by SeriesId.
     /// </summary>
     public Dictionary<int, SeriesSnapshot> Series { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets, per VOD category id, when that category was first unread: its listing failed
+    /// or came back empty while this snapshot still held movies under it. Those movies are kept on
+    /// disk and in <see cref="Movies"/> until the category answers again or has been unread longer
+    /// than the provider's full sync interval (GitHub #171). Empty in older snapshots.
+    /// </summary>
+    public Dictionary<int, DateTime> UnreadMovieCategoriesSince { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the same as <see cref="UnreadMovieCategoriesSince"/>, for series categories.
+    /// </summary>
+    public Dictionary<int, DateTime> UnreadSeriesCategoriesSince { get; set; } = new();
 
     /// <summary>
     /// Gets or sets metadata about this snapshot.
@@ -153,6 +183,15 @@ public class SeriesSnapshot
     /// Gets or sets the total number of episodes across all seasons.
     /// </summary>
     public int EpisodeCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets the episode numbers per season the provider listed, as written by
+    /// <c>EpisodeNumberSet.Encode</c> (for example <c>1:1-12,14;2:1-10</c>). Lets a skip check
+    /// confirm that every listed episode has a file, which a count alone cannot: a file of an
+    /// episode the provider no longer lists would stand in for a missing one (CodeRabbit on #213).
+    /// Null in a snapshot written before this was recorded; the checks then use the count only.
+    /// </summary>
+    public string? EpisodeNumbers { get; set; }
 
     /// <summary>
     /// Gets or sets when the series was last modified.

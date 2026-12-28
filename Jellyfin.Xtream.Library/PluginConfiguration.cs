@@ -126,6 +126,26 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public int MetadataParallelism { get; set; } = 3;
 
+    /// <summary>
+    /// Gets or sets the language genre names are written in ("en" or "nl"). Provider genres the
+    /// built-in table knows are replaced by TMDb's name for that genre in this language. Empty
+    /// (the default) writes the provider's genres unchanged.
+    /// </summary>
+    public string GenreLanguage { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets custom genre mappings, one <c>name=target</c> per line. They apply before the
+    /// built-in table, also when no genre language is set. An empty target drops the genre.
+    /// </summary>
+    public string GenreMappings { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether movie and series NFOs get no genres when the item
+    /// has a TMDb id, so Jellyfin's metadata providers supply them. Jellyfin only fills a field
+    /// the NFO left empty, so genres in the NFO would always win.
+    /// </summary>
+    public bool OmitGenresWhenTmdbIdKnown { get; set; }
+
     // =====================
     // Live TV Settings
     // =====================
@@ -174,6 +194,62 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EnableEpg { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether a programme's wide Gracenote image is replaced by
+    /// the portrait poster of the same asset when one exists, so it fits a poster card.
+    /// </summary>
+    public bool PreferPortraitProgramImages { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether programmes in Epg.xml keep the &lt;icon&gt; and
+    /// &lt;image&gt; elements of the upstream guide. Channel logos are not affected (GitHub #196).
+    /// <para>
+    /// During Refresh Guide Jellyfin downloads the image of every programme of the next two days and
+    /// stores a copy per programme under metadata/livetv, also when many programmes share one
+    /// image. Those copies are removed only when Refresh Guide runs to the end, so a refresh that
+    /// keeps failing lets the folder grow without limit. Turning this off avoids the downloads.
+    /// </para>
+    /// </summary>
+    public bool IncludeProgramImages { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the posters of this plugin's items get a small text
+    /// badge in one corner, so they can be told apart from the same title in another library. The
+    /// badge is drawn while the image is served; files on disk are never changed.
+    /// </summary>
+    public bool EnableLibraryBadge { get; set; }
+
+    /// <summary>
+    /// Gets or sets the text of the library badge (at most 12 characters are drawn).
+    /// </summary>
+    public string LibraryBadgeText { get; set; } = "IPTV";
+
+    /// <summary>
+    /// Gets or sets the corner the library badge is drawn in: TopLeft, TopRight, BottomLeft or
+    /// BottomRight. An empty or unknown value draws it bottom right.
+    /// </summary>
+    public string LibraryBadgeCorner { get; set; } = "BottomRight";
+
+    /// <summary>
+    /// Gets or sets a value indicating whether movie posters get the library badge.
+    /// </summary>
+    public bool LibraryBadgeOnMovies { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether series posters get the library badge.
+    /// </summary>
+    public bool LibraryBadgeOnSeries { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether season posters get the library badge.
+    /// </summary>
+    public bool LibraryBadgeOnSeasons { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether episode images get the library badge.
+    /// </summary>
+    public bool LibraryBadgeOnEpisodes { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the M3U playlist cache duration in minutes.
     /// </summary>
     public int M3UCacheMinutes { get; set; } = 15;
@@ -209,6 +285,31 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool LiveTvCopyAudio { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether a native-tuner channel played from Dispatcharr's own
+    /// channel URL (no login in it) offers direct play, so a client that plays MPEG-TS itself skips
+    /// ffmpeg and HLS. Not on the settings page; for measuring (homelab-ops #550).
+    /// </summary>
+    public bool LiveTvDirectPlayDispatcharr { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether native-tuner channels are handed to Jellyfin as a
+    /// local source instead of a remote one (GitHub #197).
+    /// <para>
+    /// With the user policy "Force transcoding of remote media sources" on, Jellyfin forbids copying
+    /// the video and audio of a remote source, so a channel whose audio the client could play was
+    /// re-encoded anyway. A local source is exempt from that policy. A channel with stream stats
+    /// declares no audio codec unless <see cref="LiveTvCopyAudio"/> is on, so its audio is still
+    /// re-encoded; only its video can then be copied.
+    /// </para>
+    /// <para>
+    /// Off by default, because Jellyfin skips the client's maximum bitrate only for remote sources.
+    /// A local channel above that maximum is transcoded in full, video included, which hits remote
+    /// clients with a low bitrate limit whether or not the policy is on.
+    /// </para>
+    /// </summary>
+    public bool LiveTvTreatAsLocal { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether to include adult channels.
     /// </summary>
     public bool IncludeAdultChannels { get; set; }
@@ -232,6 +333,22 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </para>
     /// </summary>
     public bool LiveTvNumberByCategory { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the native tuner puts each channel's category name
+    /// on the channel as a tag (homelab-ops #550).
+    /// <para>
+    /// With Dispatcharr the category is the channel group, so a parental-control account can be
+    /// limited to one group through Jellyfin's allowed tags.
+    /// </para>
+    /// <para>
+    /// Off by default because Jellyfin replaces a channel's tags with the tuner's tags on every
+    /// guide refresh once the tuner sends any, so tags set by hand or by a script are lost.
+    /// Override tags still win: a channel with tags in <see cref="ChannelOverrides"/> gets exactly
+    /// those and no category tag, which is how a channel is kept out of its group's tag.
+    /// </para>
+    /// </summary>
+    public bool LiveTvCategoryAsTag { get; set; }
 
     /// <summary>
     /// Gets or sets custom terms to remove from channel names. One term per line.
@@ -554,8 +671,8 @@ public class PluginConfiguration : BasePluginConfiguration
 
         // Warn on duplicate library paths (orphan cleanup cross-contamination)
         var paths = Providers
-            .Where(p => !string.IsNullOrEmpty(p.LibraryPath))
-            .Select(p => p.LibraryPath)
+            .Where(p => !string.IsNullOrEmpty(p.EffectiveLibraryPath))
+            .Select(p => p.EffectiveLibraryPath)
             .ToList();
         HasDuplicateLibraryPaths = paths.Count != paths.Distinct(StringComparer.OrdinalIgnoreCase).Count();
     }
