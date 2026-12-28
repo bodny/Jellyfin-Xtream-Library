@@ -460,6 +460,9 @@ var XtreamLibraryConfig = (function () {
             document.getElementById('chkUseSortableCatchupDayNames').checked = config.UseSortableCatchupDayNames || false;
             document.getElementById('chkEnableCatchupTrickplay').checked = config.EnableCatchupTrickplay || false;
             document.getElementById('chkShowInProgressCatchup').checked = config.ShowInProgressCatchup || false;
+            document.getElementById('chkEnableAdSkipping').checked = config.EnableAdSkipping !== false;
+            document.getElementById('chkAutoSkipAds').checked = config.AutoSkipAds !== false;
+            self.updateAdSkippingVisibility();
             document.getElementById('txtCatchupBlockMinutes').value =
                 config.CatchupBlockMinutes != null ? config.CatchupBlockMinutes : 30;
             // Zero is the intended value here, so || would quietly rewrite it to itself and, more
@@ -580,6 +583,8 @@ var XtreamLibraryConfig = (function () {
             config.UseSortableCatchupDayNames = document.getElementById('chkUseSortableCatchupDayNames').checked;
             config.EnableCatchupTrickplay = document.getElementById('chkEnableCatchupTrickplay').checked;
             config.ShowInProgressCatchup = document.getElementById('chkShowInProgressCatchup').checked;
+            config.EnableAdSkipping = document.getElementById('chkEnableAdSkipping').checked;
+            config.AutoSkipAds = document.getElementById('chkAutoSkipAds').checked;
             var catchupBlock = parseInt(document.getElementById('txtCatchupBlockMinutes').value);
             config.CatchupBlockMinutes = isNaN(catchupBlock) ? 30 : catchupBlock;
             var catchupShift = parseInt(document.getElementById('txtCatchupTimeShiftMinutes').value);
@@ -2242,6 +2247,13 @@ var XtreamLibraryConfig = (function () {
     updateCatchupVisibility: function () {
         var el = document.getElementById('catchupDependent');
         if (el) el.style.display = document.getElementById('chkEnableCatchup').checked ? '' : 'none';
+        XtreamLibraryConfig.updateAdSkippingVisibility();
+    },
+
+    updateAdSkippingVisibility: function () {
+        var row = document.getElementById('autoSkipAdsRow');
+        var chk = document.getElementById('chkEnableAdSkipping');
+        if (row && chk) row.style.display = chk.checked ? '' : 'none';
     },
 
     // The tuner choice is EnableNativeTuner shown as two options. Loading only reflects the saved
@@ -3212,6 +3224,13 @@ function initXtreamLibraryConfig() {
     if (chkEnableCatchup) {
         chkEnableCatchup.addEventListener('change', function () {
             XtreamLibraryConfig.updateCatchupVisibility();
+        });
+    }
+
+    var chkEnableAdSkipping = document.getElementById('chkEnableAdSkipping');
+    if (chkEnableAdSkipping) {
+        chkEnableAdSkipping.addEventListener('change', function () {
+            XtreamLibraryConfig.updateAdSkippingVisibility();
         });
     }
 

@@ -31,6 +31,8 @@ const CATCHUP_IDS = [
     'chkShowCatchupInJellyfin',
     'txtCatchupTimeShiftMinutes',
     'txtCatchupBlockMinutes',
+    'chkEnableAdSkipping',
+    'chkAutoSkipAds',
 ];
 
 test('every catch-up control the script binds exists in the page', () => {

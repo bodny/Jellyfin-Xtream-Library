@@ -491,6 +491,18 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public int CatchupBlockMinutes { get; set; } = 30;
 
+    /// <summary>
+    /// Gets or sets a value indicating whether Magio ad break markers are shown on the OSD
+    /// timeline for catch-up and timeshift VOD streams and exposed to the player for skipping.
+    /// </summary>
+    public bool EnableAdSkipping { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether ad breaks are skipped automatically during
+    /// catch-up and timeshift VOD playback instead of offering a manual skip button.
+    /// </summary>
+    public bool AutoSkipAds { get; set; } = true;
+
     // =====================
     // Legacy fields — kept for XML deserialization during migration only.
     // Read by MigrateConfigurationIfNeeded() in Plugin.cs.

@@ -111,6 +111,8 @@ function fixture() {
         ShowCatchupInJellyfin: true,
         CatchupBlockMinutes: 0,
         CatchupTimeShiftMinutes: -60,
+        EnableAdSkipping: false,
+        AutoSkipAds: false,
         EnableLibraryBadge: true,
         LibraryBadgeText: 'STREAM',
         LibraryBadgeCorner: 'TopLeft',
@@ -250,6 +252,26 @@ test('Live TV and catch-up settings survive a save while their switch is off', a
         'EmitCredentialedCatchupSource', 'CatchupBlockMinutes', 'CatchupTimeShiftMinutes', 'LiveChannelMode']) {
         assert.deepStrictEqual(saved[key], stored[key], key + ' changed while its section was switched off');
     }
+});
+
+test('ad skipping defaults to on for missing settings and auto-skip row follows its switch', async () => {
+    const legacy = fixture();
+    delete legacy.EnableAdSkipping;
+    delete legacy.AutoSkipAds;
+    const loaded = await roundTrip(legacy);
+    assert.strictEqual(loaded.page.elements.chkEnableAdSkipping.checked, true);
+    assert.strictEqual(loaded.page.elements.chkAutoSkipAds.checked, true);
+    assert.strictEqual(loaded.page.elements.autoSkipAdsRow.style.display, '');
+    assert.strictEqual(loaded.saved.EnableAdSkipping, true);
+    assert.strictEqual(loaded.saved.AutoSkipAds, true);
+
+    const manual = await roundTrip(Object.assign(fixture(), { EnableAdSkipping: true, AutoSkipAds: false }));
+    assert.strictEqual(manual.saved.EnableAdSkipping, true);
+    assert.strictEqual(manual.saved.AutoSkipAds, false);
+
+    const off = await roundTrip(fixture());
+    assert.strictEqual(off.page.elements.chkEnableAdSkipping.checked, false);
+    assert.strictEqual(off.page.elements.autoSkipAdsRow.style.display, 'none');
 });
 
 test('a drawn category list is still read, so clearing every tick is saved', async () => {

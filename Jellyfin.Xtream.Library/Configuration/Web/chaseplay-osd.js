@@ -15,6 +15,13 @@
     var BTN_CANCEL_CLASS = 'xtream-chaseplay-btn-cancel';
     var BTN_DETAIL_NEXT_CLASS = 'xtream-detail-btn-next';
     var NEXT_BAR_CLASS = 'xtream-chaseplay-next-bar';
+    var AD_BAND_CLASS = 'xtream-chaseplay-ad-band';
+    var BTN_SKIP_AD_CLASS = 'xtream-chaseplay-btn-skip-ad';
+    var AD_TOAST_CLASS = 'xtream-chaseplay-ad-toast';
+    var AD_BREAKS_CHASE_TTL_MS = 60000;
+    var AD_BREAKS_VOD_TTL_MS = 300000;
+    var AD_BREAKS_RETRY_MS = 15000;
+    var AD_SKIP_COOLDOWN_MS = 3000;
     var CHASE_ID_RE = /\/xtreamlibrary\/chaseplay\/([^\/?#]+)\/master\.m3u8/i;
     var VOD_ID_RE = /\/xtreamlibrary\/chaseplay\/([^\/?#]+)\/vod\.m3u8/i;
     var PLAYBACK_INFO_ITEM_RE = /\/items\/([^\/?#]+)\/playbackinfo/i;
@@ -34,7 +41,9 @@
             timeshiftTitle: 'Switch to catch-up at live edge for seeking',
             liveTvLabel: 'Live TV',
             nextPrefix: 'Next: ',
-            cancelLabel: 'Cancel'
+            cancelLabel: 'Cancel',
+            skipAdLabel: 'Skip ad',
+            adSkippedLabel: 'Ad skipped'
         },
         sk: {
             startLabel: 'Od za\u010diatku',
@@ -44,7 +53,9 @@
             timeshiftTitle: 'Prepn\u00fa\u0165 do arch\u00edvu na \u017eiv\u00fd okraj (pret\u00e1\u010danie)',
             liveTvLabel: '\u017div\u00e1 TV',
             nextPrefix: '\u010eal\u0161ia: ',
-            cancelLabel: 'Zru\u0161i\u0165'
+            cancelLabel: 'Zru\u0161i\u0165',
+            skipAdLabel: 'Presko\u010di\u0165 reklamu',
+            adSkippedLabel: 'Reklama presko\u010den\u00e1'
         },
         cs: {
             startLabel: 'Od za\u010d\u00e1tku',
@@ -54,7 +65,9 @@
             timeshiftTitle: 'P\u0159epnout do archivu na \u017eiv\u00fd okraj (p\u0159et\u00e1\u010den\u00ed)',
             liveTvLabel: '\u017div\u00e1 TV',
             nextPrefix: 'Dal\u0161\u00ed: ',
-            cancelLabel: 'Zru\u0161it'
+            cancelLabel: 'Zru\u0161it',
+            skipAdLabel: 'P\u0159esko\u010dit reklamu',
+            adSkippedLabel: 'Reklama p\u0159esko\u010dena'
         },
         de: {
             startLabel: 'Von Anfang an',
@@ -64,7 +77,9 @@
             timeshiftTitle: 'Zur\u00fcckspulen im Archiv am Live-Rand',
             liveTvLabel: 'Live-TV',
             nextPrefix: 'N\u00e4chste: ',
-            cancelLabel: 'Abbrechen'
+            cancelLabel: 'Abbrechen',
+            skipAdLabel: 'Werbung \u00fcberspringen',
+            adSkippedLabel: 'Werbung \u00fcbersprungen'
         },
         pl: {
             startLabel: 'Od pocz\u0105tku',
@@ -74,7 +89,9 @@
             timeshiftTitle: 'Prze\u0142\u0105cz do archiwum na \u017cywo (przewijanie)',
             liveTvLabel: 'TV na \u017cywo',
             nextPrefix: 'Nast\u0119pny: ',
-            cancelLabel: 'Anuluj'
+            cancelLabel: 'Anuluj',
+            skipAdLabel: 'Pomi\u0144 reklam\u0119',
+            adSkippedLabel: 'Reklama pomini\u0119ta'
         },
         hu: {
             startLabel: 'Elej\u00e9r\u0151l',
@@ -84,7 +101,9 @@
             timeshiftTitle: 'V\u00e1lt\u00e1s arch\u00edvumra az \u00e9l\u0151 sz\u00e9len',
             liveTvLabel: '\u00c9l\u0151 TV',
             nextPrefix: 'K\u00f6vetkez\u0151: ',
-            cancelLabel: 'M\u00e9gse'
+            cancelLabel: 'M\u00e9gse',
+            skipAdLabel: 'Rekl\u00e1m \u00e1tugr\u00e1sa',
+            adSkippedLabel: 'Rekl\u00e1m \u00e1tugrva'
         }
     };
 
@@ -117,6 +136,19 @@
     var autoNextTriggeredForId = '';
     var autoNextShownAt = 0;
     var detailInfoCache = {};
+    var adState = {
+        id: '',
+        enabled: false,
+        autoSkip: true,
+        breaks: [],
+        fetchedAt: 0,
+        nextFetchAt: 0,
+        seq: 0,
+        lastSkipAt: 0,
+        bandsSig: '',
+        bandsContainer: null
+    };
+    var adToastTimer = null;
 
     function ensureStyle() {
         if (document.getElementById(STYLE_ID)) {
@@ -142,7 +174,11 @@
             '.' + BTN_CANCEL_CLASS + '{background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.3);color:#ddd;}' +
             '.' + BTN_CANCEL_CLASS + ':hover,.' + BTN_CANCEL_CLASS + ':focus{background:rgba(255,255,255,0.22);border-color:#fff;color:#fff;}' +
             '.' + BTN_DETAIL_NEXT_CLASS + '{width:auto;height:auto;min-width:0;padding:0.5em 1em;margin:0 0.4em;border-radius:1.4em;display:inline-flex;align-items:center;vertical-align:middle;font-size:0.95em;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.32);color:#fff;}' +
-            '.' + BTN_DETAIL_NEXT_CLASS + ':hover,.' + BTN_DETAIL_NEXT_CLASS + ':focus{background:rgba(255,255,255,0.3);border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,0.55);transform:scale(1.04);}';
+            '.' + BTN_DETAIL_NEXT_CLASS + ':hover,.' + BTN_DETAIL_NEXT_CLASS + ':focus{background:rgba(255,255,255,0.3);border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,0.55);transform:scale(1.04);}' +
+            '.' + AD_BAND_CLASS + '{position:absolute;top:50%;height:4px;transform:translateY(-50%);background:rgba(245,158,11,0.9);border-radius:2px;pointer-events:none;z-index:9;}' +
+            '.' + BTN_SKIP_AD_CLASS + '{position:fixed;right:2.5em;bottom:11em;z-index:21;padding:0.55em 1em;font-size:0.95em;font-weight:600;background:rgba(245,158,11,0.95);color:#111;border:1px solid rgba(255,255,255,0.45);border-radius:0.8em;box-shadow:0 4px 18px rgba(0,0,0,0.65);cursor:pointer;}' +
+            '.' + BTN_SKIP_AD_CLASS + ':hover,.' + BTN_SKIP_AD_CLASS + ':focus{background:#fbbf24;color:#000;border-color:#fff;outline:none;}' +
+            '.' + AD_TOAST_CLASS + '{position:fixed;right:2.5em;bottom:15em;z-index:22;padding:0.45em 0.85em;font-size:0.9em;font-weight:600;background:rgba(15,15,15,0.92);color:#fbbf24;border:1px solid rgba(245,158,11,0.55);border-radius:0.7em;box-shadow:0 4px 14px rgba(0,0,0,0.55);pointer-events:none;}';
         (document.head || document.documentElement).appendChild(style);
     }
 
@@ -1298,6 +1334,332 @@
         return overlay;
     }
 
+    function clearAdBands() {
+        removeNodesByClass(AD_BAND_CLASS);
+        adState.bandsSig = '';
+        adState.bandsContainer = null;
+    }
+
+    function hideAdSkipButton() {
+        removeNodesByClass(BTN_SKIP_AD_CLASS);
+    }
+
+    function hideAdToast() {
+        if (adToastTimer) {
+            window.clearTimeout(adToastTimer);
+            adToastTimer = null;
+        }
+        removeNodesByClass(AD_TOAST_CLASS);
+    }
+
+    function resetAdStateForId(id) {
+        if (adState.id === id) {
+            return;
+        }
+        adState.seq += 1;
+        adState.id = id || '';
+        adState.enabled = false;
+        adState.autoSkip = true;
+        adState.breaks = [];
+        adState.fetchedAt = 0;
+        adState.nextFetchAt = 0;
+        adState.lastSkipAt = 0;
+        clearAdBands();
+        hideAdSkipButton();
+        hideAdToast();
+    }
+
+    function fetchAdBreaks(mode) {
+        if (!window.fetch) {
+            return;
+        }
+        var current = mode === 'chase' ? activeChase : activeVod;
+        if (!current || !current.id) {
+            return;
+        }
+        var id = current.id;
+        resetAdStateForId(id);
+        var now = Date.now();
+        if (now < adState.nextFetchAt) {
+            return;
+        }
+        var intervalMs = mode === 'chase' ? AD_BREAKS_CHASE_TTL_MS : AD_BREAKS_VOD_TTL_MS;
+        if (adState.fetchedAt > 0 && (now - adState.fetchedAt) < intervalMs) {
+            adState.nextFetchAt = adState.fetchedAt + intervalMs;
+            return;
+        }
+
+        adState.nextFetchAt = now + AD_BREAKS_RETRY_MS;
+        var seq = adState.seq;
+        var url = '../XtreamLibrary/ChasePlay/' + encodeURIComponent(id) + '/adbreaks';
+        window.fetch(url).then(function (resp) {
+            if (!resp || !resp.ok) {
+                return null;
+            }
+            return resp.json();
+        }).then(function (data) {
+            if (!data || seq !== adState.seq || adState.id !== id) {
+                return;
+            }
+            var cur = mode === 'chase' ? activeChase : activeVod;
+            if (!cur || cur.id !== id) {
+                return;
+            }
+            var list = [];
+            if (data.adBreaks && data.adBreaks.length) {
+                for (var i = 0; i < data.adBreaks.length; i++) {
+                    var raw = data.adBreaks[i];
+                    var s = Number(raw && raw.start);
+                    var e = Number(raw && raw.end);
+                    if (isFinite(s) && isFinite(e) && e > s) {
+                        list.push({ start: s, end: e });
+                    }
+                }
+            }
+            adState.enabled = data.enabled === true;
+            adState.autoSkip = data.autoSkip !== false;
+            adState.breaks = list;
+            adState.fetchedAt = Date.now();
+            adState.nextFetchAt = adState.fetchedAt + intervalMs;
+            updateOverlay();
+        }).catch(function () {
+            // Keep any previously fetched intervals; retry after the retry interval.
+        });
+    }
+
+    function findCurrentAdBreak(t) {
+        if (!adState.enabled || !isFinite(t) || t < 0) {
+            return null;
+        }
+        for (var i = 0; i < adState.breaks.length; i++) {
+            var b = adState.breaks[i];
+            if (t >= b.start - 0.05 && t < b.end - 1.0) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    function computeAdSkipTarget(b, t, maxSeek) {
+        if (!b || !(maxSeek > 0)) {
+            return 0;
+        }
+        var target = b.end + 0.2;
+        if (target > maxSeek) {
+            target = maxSeek;
+        }
+        if (!(target > t + 1.0) || target < b.end - 3.0) {
+            return 0;
+        }
+        return target;
+    }
+
+    function getAdBandDuration(video, mode, maxSeek) {
+        var dur = 0;
+        if (mode === 'chase') {
+            dur = getRuntimeSeconds();
+        } else if (activeVod && activeVod.runtimeSec > 0) {
+            dur = activeVod.runtimeSec;
+        }
+        if (!(dur > 0) && video && isFinite(video.duration) && video.duration > 0) {
+            dur = video.duration;
+        }
+        if (!(dur > 0)) {
+            dur = maxSeek;
+        }
+        return dur;
+    }
+
+    function updateAdBands(video, mode, maxSeek) {
+        if (!adState.enabled || !adState.breaks.length) {
+            clearAdBands();
+            return;
+        }
+        var dur = getAdBandDuration(video, mode, maxSeek);
+        if (!(dur > 0)) {
+            clearAdBands();
+            return;
+        }
+
+        var container = null;
+        var slider = document.querySelector('.videoOsdBottom .osdPositionSlider');
+        if (slider) {
+            container = findSliderContainer(slider);
+        }
+        if (!container) {
+            container = document.querySelector('.sliderContainer');
+        }
+        if (!container) {
+            clearAdBands();
+            return;
+        }
+
+        var parts = [];
+        for (var i = 0; i < adState.breaks.length; i++) {
+            var b = adState.breaks[i];
+            var s = Math.max(0, b.start);
+            var e = Math.min(dur, b.end);
+            if (e <= s) {
+                continue;
+            }
+            var left = Math.min(100, Math.max(0, (s / dur) * 100));
+            var width = Math.min(100 - left, Math.max(0, (e - s) / dur * 100));
+            if (width > 0) {
+                parts.push({ left: left, width: width, label: s.toFixed(1) + '-' + e.toFixed(1) });
+            }
+        }
+        if (!parts.length) {
+            clearAdBands();
+            return;
+        }
+
+        var sigParts = [];
+        for (var j = 0; j < parts.length; j++) {
+            sigParts.push(parts[j].label);
+        }
+        var sig = dur.toFixed(2) + '|' + sigParts.join(',');
+        if (adState.bandsContainer === container && adState.bandsSig === sig) {
+            return;
+        }
+
+        clearAdBands();
+        ensureStyle();
+        if (window.getComputedStyle && window.getComputedStyle(container).position === 'static') {
+            container.style.position = 'relative';
+        }
+        for (var k = 0; k < parts.length; k++) {
+            var band = document.createElement('div');
+            band.className = AD_BAND_CLASS;
+            band.style.left = parts[k].left.toFixed(3) + '%';
+            band.style.width = parts[k].width.toFixed(3) + '%';
+            container.appendChild(band);
+        }
+        adState.bandsContainer = container;
+        adState.bandsSig = sig;
+    }
+
+    function showAdToast() {
+        ensureStyle();
+        var strings = getStrings();
+        var toast = document.querySelector('.' + AD_TOAST_CLASS);
+        if (!toast) {
+            toast = document.createElement('div');
+            toast.className = AD_TOAST_CLASS;
+            document.body.appendChild(toast);
+        }
+        toast.textContent = strings.adSkippedLabel;
+        if (adToastTimer) {
+            window.clearTimeout(adToastTimer);
+        }
+        adToastTimer = window.setTimeout(function () {
+            adToastTimer = null;
+            removeNodesByClass(AD_TOAST_CLASS);
+        }, 3000);
+    }
+
+    function performAdSkip(video, target) {
+        try {
+            adState.lastSkipAt = Date.now();
+            video.currentTime = target;
+            showAdToast();
+        } catch (err) {
+            // Ignore seek errors during stream teardown.
+        }
+    }
+
+    function skipCurrentAdManually() {
+        var video = boundVideo || document.querySelector('video');
+        if (!video || !adState.enabled) {
+            return;
+        }
+        var mode = activeChase ? 'chase' : (activeVod ? 'vod' : '');
+        if (!mode) {
+            return;
+        }
+        var maxSeek = mode === 'chase' ? getMaxSeekSeconds(video, getRuntimeSeconds()) : getLiveEdgeSeconds(video);
+        var b = findCurrentAdBreak(video.currentTime);
+        var target = computeAdSkipTarget(b, video.currentTime, maxSeek);
+        if (target > 0) {
+            performAdSkip(video, target);
+            hideAdSkipButton();
+            updateOverlay();
+        }
+    }
+
+    function ensureAdSkipButton() {
+        ensureStyle();
+        var strings = getStrings();
+        var btn = document.querySelector('.' + BTN_SKIP_AD_CLASS);
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'xtream-chaseplay-btn ' + BTN_SKIP_AD_CLASS;
+            btn.addEventListener('click', function (ev) {
+                if (ev && ev.stopPropagation) {
+                    ev.stopPropagation();
+                }
+                skipCurrentAdManually();
+            });
+            document.body.appendChild(btn);
+        }
+        if (btn.textContent !== strings.skipAdLabel) {
+            btn.textContent = strings.skipAdLabel;
+        }
+    }
+
+    function updateAdSkipping(video) {
+        var mode = '';
+        var id = '';
+        if (activeChase) {
+            mode = 'chase';
+            id = activeChase.id;
+        } else if (activeVod) {
+            mode = 'vod';
+            id = activeVod.id;
+        }
+
+        if (!id) {
+            resetAdStateForId('');
+            return;
+        }
+
+        if (!video) {
+            clearAdBands();
+            hideAdSkipButton();
+            return;
+        }
+
+        fetchAdBreaks(mode);
+        if (!adState.enabled || !adState.breaks.length) {
+            clearAdBands();
+            hideAdSkipButton();
+            return;
+        }
+
+        var maxSeek = mode === 'chase'
+            ? getMaxSeekSeconds(video, getRuntimeSeconds())
+            : getLiveEdgeSeconds(video);
+        updateAdBands(video, mode, maxSeek);
+
+        var t = video.currentTime;
+        var b = findCurrentAdBreak(t);
+        var target = b ? computeAdSkipTarget(b, t, maxSeek) : 0;
+        if (!b || !(target > 0)) {
+            hideAdSkipButton();
+            return;
+        }
+
+        if (adState.autoSkip) {
+            hideAdSkipButton();
+            var now = Date.now();
+            if (now - adState.lastSkipAt >= AD_SKIP_COOLDOWN_MS) {
+                performAdSkip(video, target);
+            }
+        } else {
+            ensureAdSkipButton();
+        }
+    }
+
     function updateOverlay() {
         if (isUpdatingOverlay) {
             return;
@@ -1445,6 +1807,7 @@
 
         var video = document.querySelector('video');
         inspectVideoSource(video);
+        updateAdSkipping(video);
 
         if (!activeChase) {
             removeNodesByClass(OVERLAY_CLASS);
