@@ -4,6 +4,23 @@
 
 # Jellyfin Xtream Library
 
+## bodny fork — Direct HLS Catch-up, Chase-Play OSD, On-Demand Trickplay & Archive VOD
+
+This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.com/bodny/Jellyfin-Xtream-Library)) maintained directly on `main`, built on top of [cvb941/Jellyfin-Xtream-Library](https://github.com/cvb941/Jellyfin-Xtream-Library) (DASH beta for Jellyfin 12) and upstream [firestaerter3/Jellyfin-Xtream-Library](https://github.com/firestaerter3/Jellyfin-Xtream-Library). Licensed under GPL-3.0-or-later and targeting **Jellyfin 12 / .NET 10**.
+
+### Additions & improvements over cvb941/Jellyfin-Xtream-Library
+- **Direct HLS playback without FFmpeg (`ChasePlayController`):** Finished catch-up programmes, in-progress start-over (`EVENT` HLS), and Xtream VOD HLS (`/movie/...m3u8`) movies stream directly via Jellyfin without spawning FFmpeg remuxing. Both MediaSource metadata parsing and proxied master playlists select the highest `(height, bandwidth)` video variant while preserving all audio and subtitle tracks.
+- **Chase-Play OSD overlay (`chaseplay-osd.js`):** Adds a live-edge seekbar indicator, seek clamping, **Start over** / **LIVE** controls (with synthetic chapters fallback for native clients such as Android TV / Chromecast), **Start over** / **Rewind** buttons during Live TV playback (backed by serialized on-demand loading of today's catch-up folder and TTL retry logic), a cancelable auto-next countdown bar at the end of a programme, and a detail-page **Next** programme button.
+- **On-demand scrubbing trickplay (`CatchupTrickplayManager`):** Generates scrubbing preview tiles on demand for both catch-up programmes and HLS VOD movies, with automatic cache pruning, lookahead prefetch, and lowest-bandwidth HLS window slicing (`#EXT-X-DISCONTINUITY`-safe, no `-ss` seek timeouts).
+- **Archive VOD sync filtering (`SkipUnmatchedMovies`):** Optional setting to skip creating `.strm` files for VOD entries without a TMDb match.
+- **Catch-up browsing improvements:** XMLTV programme thumbnails, optional air date in programme titles, sortable day folder names ordered newest-first (*Today* at the top), and removal of Jellyfin's auto-generated day-folder Primary collage.
+
+### Building from source
+```text
+dotnet build -c Release
+dotnet test -c Release --no-build
+```
+
 ## cvb941 fork — DASH beta for Jellyfin 12
 
 Add this repository in **Dashboard → Plugins → Repositories**, then install **Xtream Library 2.0.20.3** and restart Jellyfin:
