@@ -297,4 +297,92 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         Assert.Same(innerManifest, await sut.GetTrickplayManifest(otherVideo));
         inner.Verify(m => m.GetTrickplayManifest(It.IsAny<BaseItem>()), Times.Exactly(2));
     }
+
+    [Fact]
+    public void SelectLowestBandwidthVariant_PicksLowestBandwidthAndResolvesRelativeUri()
+    {
+        var master = string.Join("\n", new[]
+        {
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720",
+            "video/0.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1300000,RESOLUTION=960x540",
+            "video/1.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=360000,RESOLUTION=480x270",
+            "video/2.m3u8",
+        });
+
+        var selected = CatchupTrickplayManager.SelectLowestBandwidthVariant(master, new Uri("http://proxy.test/hls/abc/master.m3u8"));
+        Assert.NotNull(selected);
+        Assert.Equal("http://proxy.test/hls/abc/video/2.m3u8", selected!.AbsoluteUri);
+
+        Assert.Null(CatchupTrickplayManager.SelectLowestBandwidthVariant("#EXTM3U\n#EXTINF:4.0,\nseg.m4s", new Uri("http://proxy.test/video/0.m3u8")));
+    }
+
+    [Fact]
+    public void BuildSlicedHlsPlaylist_SlicesAfterDiscontinuityWithoutPriorPart()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        for (int i = 0; i < 3; i++)
+        {
+            sb.AppendLine("#EXTINF:100.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-DISCONTINUITY");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p1/2/init.mp4\"");
+        for (int i = 0; i < 4; i++)
+        {
+            sb.AppendLine("#EXTINF:100.000000,");
+            sb.AppendLine($"p1/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var sliced = CatchupTrickplayManager.BuildSlicedHlsPlaylist(segments, 400, 100);
+        Assert.NotNull(sliced);
+        Assert.DoesNotContain("p0/2/init.mp4", sliced, StringComparison.Ordinal);
+        Assert.DoesNotContain("#EXT-X-DISCONTINUITY", sliced, StringComparison.Ordinal);
+        Assert.Contains("#EXT-X-MAP:URI=\"http://proxy.test/hls/sid/video/p1/2/init.mp4\"", sliced, StringComparison.Ordinal);
+        Assert.Contains("p1/2/seg1.m4s", sliced, StringComparison.Ordinal);
+        Assert.DoesNotContain("p1/2/seg0.m4s", sliced, StringComparison.Ordinal);
+        Assert.DoesNotContain("p1/2/seg2.m4s", sliced, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildSlicedHlsPlaylist_StraddlingDiscontinuityPreservesBothMapsAndDiscontinuity()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        for (int i = 0; i < 3; i++)
+        {
+            sb.AppendLine("#EXTINF:100.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-DISCONTINUITY");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p1/2/init.mp4\"");
+        for (int i = 0; i < 3; i++)
+        {
+            sb.AppendLine("#EXTINF:100.000000,");
+            sb.AppendLine($"p1/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var sliced = CatchupTrickplayManager.BuildSlicedHlsPlaylist(segments, 250, 100);
+        Assert.NotNull(sliced);
+        var p0Pos = sliced!.IndexOf("p0/2/init.mp4", StringComparison.Ordinal);
+        var discPos = sliced.IndexOf("#EXT-X-DISCONTINUITY", StringComparison.Ordinal);
+        var p1Pos = sliced.IndexOf("p1/2/init.mp4", StringComparison.Ordinal);
+        Assert.True(p0Pos >= 0 && discPos > p0Pos && p1Pos > discPos);
+        Assert.Contains("p0/2/seg2.m4s", sliced, StringComparison.Ordinal);
+        Assert.Contains("p1/2/seg0.m4s", sliced, StringComparison.Ordinal);
+    }
 }
