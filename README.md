@@ -33,11 +33,11 @@ This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.c
    ```
    Copy `Jellyfin.Xtream.Library/bin/Release/net10.0/Jellyfin.Xtream.Library.dll` into Jellyfin's plugin directory (e.g. `<jellyfin-config>/data/plugins/XtreamLibrary_2.0.44.1/Jellyfin.Xtream.Library.dll`, or overwrite the DLL inside an existing `XtreamLibrary_*` folder) and restart Jellyfin.
 
-2. **Recommended Magio (`magiogo-iptv-server`) configuration:**
+2. **Recommended Magio ([`magiogo-iptv-server`](https://github.com/cvb941/magiogo-iptv-server)) configuration:**
    - Disable the separate **Jellyfin Xtream** plugin if installed (both register a channel named `Xtream Catch-up`).
    - In **Dashboard → Plugins → Xtream Library → Live TV**, enter your `magiogo-iptv-server` Xtream URL and credentials, select **Stream Format → DASH**, and leave manual time correction at **0**.
    - Enable **Catch-up**, **Show catch-up in Jellyfin**, and **Show in-progress catch-up**; set **Block Length Where There Is No Guide** to **0** (Magio serves full scheduled programmes, not arbitrary blocks).
-   - Optionally enable **Catch-up trickplay** (on-demand scrubbing previews), **Enable ad skipping** / **Auto-skip ads** (requires `magiogo-iptv-server` with `/hls/<sid>/adbreaks`), and **Skip unmatched movies** when syncing 7-day archive VOD movies.
+   - Optionally enable **Catch-up trickplay** (on-demand scrubbing previews), **Enable ad skipping** / **Auto-skip ads** (requires [`magiogo-iptv-server`](https://github.com/cvb941/magiogo-iptv-server) with `/hls/<sid>/adbreaks`), and **Skip unmatched movies** when syncing 7-day archive VOD movies.
 
 3. **Running tests:**
    ```text
