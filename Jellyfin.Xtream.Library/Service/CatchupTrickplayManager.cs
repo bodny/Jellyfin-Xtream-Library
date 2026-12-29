@@ -190,13 +190,13 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return string.Empty;
         }
 
-        MaybeScheduleCacheCleanup();
-
         var itemDir = Path.Combine(_cacheRoot, item.Id.ToString("N", CultureInfo.InvariantCulture), width.ToString(CultureInfo.InvariantCulture));
         var tilePath = Path.Combine(itemDir, $"{index.ToString(CultureInfo.InvariantCulture)}.jpg");
         var result = File.Exists(tilePath)
             ? tilePath
             : await GetOrGenerateTileAsync(target, index, tilePath).ConfigureAwait(false);
+
+        MaybeScheduleCacheCleanup();
 
         if (!string.IsNullOrEmpty(result) && index + 1 < tileCount)
         {
@@ -475,6 +475,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
         var cutoff = utcNow.AddDays(-Math.Max(1, retentionDays));
         var deleted = 0;
+        var touchedDirs = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var file in Directory.EnumerateFiles(cacheRoot, "*.jpg", SearchOption.AllDirectories))
         {
@@ -484,6 +485,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
                 {
                     File.Delete(file);
                     deleted++;
+                    var dir = Path.GetDirectoryName(file);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        touchedDirs.Add(dir);
+                    }
                 }
             }
             catch (IOException)
@@ -496,30 +502,44 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             }
         }
 
-        PruneEmptyDirectories(cacheRoot);
+        PruneEmptyAncestors(cacheRoot, touchedDirs);
         return deleted;
     }
 
-    private static void PruneEmptyDirectories(string root)
+    private static void PruneEmptyAncestors(string cacheRoot, IEnumerable<string> touchedDirs)
     {
-        try
+        var rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(cacheRoot));
+        foreach (var startDir in touchedDirs)
         {
-            foreach (var dir in Directory.EnumerateDirectories(root))
+            var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(startDir));
+            while (!string.IsNullOrEmpty(current) && !string.Equals(current, rootFull, StringComparison.Ordinal))
             {
-                PruneEmptyDirectories(dir);
-                if (!Directory.EnumerateFileSystemEntries(dir).GetEnumerator().MoveNext())
+                try
                 {
-                    Directory.Delete(dir, recursive: false);
+                    if (!Directory.Exists(current) || Directory.EnumerateFileSystemEntries(current).GetEnumerator().MoveNext())
+                    {
+                        break;
+                    }
+
+                    Directory.Delete(current, recursive: false);
                 }
+                catch (IOException)
+                {
+                    break;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    break;
+                }
+
+                var parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent))
+                {
+                    break;
+                }
+
+                current = Path.TrimEndingDirectorySeparator(parent);
             }
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
         }
     }
 

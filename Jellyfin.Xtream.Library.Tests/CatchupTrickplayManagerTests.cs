@@ -181,6 +181,23 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task PruneExpiredCache_LeavesUnrelatedEmptyTileDirectoryIntact()
+    {
+        var oldFile = Path.Combine(_tempDir, "olditem", "320", "0.jpg");
+        var inflightDir = Path.Combine(_tempDir, "inflight", "320");
+        Directory.CreateDirectory(Path.GetDirectoryName(oldFile)!);
+        Directory.CreateDirectory(inflightDir);
+        await File.WriteAllBytesAsync(oldFile, new byte[] { 1, 2, 3 });
+        File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddDays(-10));
+
+        var deleted = CatchupTrickplayManager.PruneExpiredCache(_tempDir, DateTime.UtcNow, retentionDays: 8);
+
+        Assert.Equal(1, deleted);
+        Assert.False(Directory.Exists(Path.Combine(_tempDir, "olditem")));
+        Assert.True(Directory.Exists(inflightDir));
+    }
+
+    [Fact]
     public async Task GetTrickplayTilePathAsync_PrefetchesNextTileInBackground()
     {
         var inner = new Mock<ITrickplayManager>(MockBehavior.Strict);
