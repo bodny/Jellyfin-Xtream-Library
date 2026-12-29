@@ -50,7 +50,7 @@ public class ChasePlayAdBreaksTests
     private static HttpResponseMessage Json(string body, HttpStatusCode status = HttpStatusCode.OK)
         => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
-    private static string MasterWithSid(string sid = Sid, string baseUrl = "http://192.168.55.3:5050")
+    private static string MasterWithSid(string sid = Sid, string baseUrl = "http://127.0.0.1:5050")
         => $"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n{baseUrl}/hls/{sid}/video/0.m3u8\n";
 
     private static string TwoBreaksJson()
@@ -104,8 +104,8 @@ public class ChasePlayAdBreaksTests
         breaks[0].TryGetProperty("skipAfter", out _).Should().BeFalse();
 
         urls.Should().Contain($"{upstream}");
-        // Origin comes from the absolute variant URL in the master playlist (192.168.55.3:5050).
-        urls.Should().Contain($"http://192.168.55.3:5050/hls/{Sid}/adbreaks");
+        // Origin comes from the absolute variant URL in the master playlist (127.0.0.1:5050).
+        urls.Should().Contain($"http://127.0.0.1:5050/hls/{Sid}/adbreaks");
         urls.Count.Should().Be(2);
 
         // Second call within TTL must come from cache.
@@ -173,7 +173,7 @@ public class ChasePlayAdBreaksTests
     public async Task GetAdBreaks_UsesUpstreamAuthorityWhenVariantUrlsAreRelative()
     {
         var id = NewRouteId();
-        ChasePlayController.Register(id, "http://192.168.55.3:5050/timeshift/u/p/60/2026-12-28:10-00/4044.m3u8", null, isLive: true);
+        ChasePlayController.Register(id, "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-28:10-00/4044.m3u8", null, isLive: true);
         var urls = new ConcurrentQueue<string>();
 
         var controller = CreateController((req, _) =>
@@ -191,7 +191,7 @@ public class ChasePlayAdBreaksTests
 
         using var doc = ParseOk(await controller.GetAdBreaks(id, CancellationToken.None));
         doc.RootElement.GetProperty("enabled").GetBoolean().Should().BeTrue();
-        urls.Should().Contain($"http://192.168.55.3:5050/hls/{Sid}/adbreaks");
+        urls.Should().Contain($"http://127.0.0.1:5050/hls/{Sid}/adbreaks");
     }
 
     [Fact]

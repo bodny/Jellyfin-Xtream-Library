@@ -885,7 +885,7 @@ public class ChasePlayOsdTests
             Id = strmMovieId,
             Container = "strm",
             IsInfiniteStream = false,
-            Path = "http://192.168.55.3:5050/movie/magio/magio/77720488.m3u8",
+            Path = "http://127.0.0.1:5050/movie/u/p/77720488.m3u8",
             RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
         };
         var mp4Movie = new MediaSourceInfo
