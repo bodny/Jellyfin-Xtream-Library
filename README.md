@@ -4,21 +4,24 @@
 
 # Jellyfin Xtream Library
 
-## bodny fork — Direct HLS Catch-up, Chase-Play OSD, On-Demand Trickplay & Archive VOD
+## bodny fork — Direct HLS Catch-up, Chase-Play OSD, Ad-Skipping, Trickplay & Archive VOD
 
 This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.com/bodny/Jellyfin-Xtream-Library)) maintained directly on `main`, based on upstream [firestaerter3/Jellyfin-Xtream-Library](https://github.com/firestaerter3/Jellyfin-Xtream-Library) (**v2.0.44.0**) and incorporating Magio DASH support from [cvb941/Jellyfin-Xtream-Library](https://github.com/cvb941/Jellyfin-Xtream-Library). Licensed under GPL-3.0-or-later and targeting **Jellyfin 12 / .NET 10**.
 
-### Additions & improvements over cvb941/Jellyfin-Xtream-Library
-- **Direct HLS playback without FFmpeg (`ChasePlayController`):** Finished catch-up programmes, in-progress start-over (`EVENT` HLS), and Xtream VOD HLS (`/movie/...m3u8`) movies stream directly via Jellyfin without spawning FFmpeg remuxing. Both MediaSource metadata parsing and proxied master playlists select the highest `(height, bandwidth)` video variant while preserving all audio and subtitle tracks.
-- **Chase-Play OSD overlay (`chaseplay-osd.js`):** Adds a live-edge seekbar indicator, seek clamping, **Start over** / **LIVE** controls (with synthetic chapters fallback for native clients such as Android TV / Chromecast), **Start over** / **Rewind** buttons during Live TV playback (backed by serialized on-demand loading of today's catch-up folder and TTL retry logic), a cancelable auto-next countdown bar at the end of a programme, and a detail-page **Next** programme button.
-- **On-demand scrubbing trickplay (`CatchupTrickplayManager`):** Generates scrubbing preview tiles on demand for both catch-up programmes and HLS VOD movies, with automatic cache pruning, lookahead prefetch, and lowest-bandwidth HLS window slicing (`#EXT-X-DISCONTINUITY`-safe, no `-ss` seek timeouts).
-- **Archive VOD sync filtering (`SkipUnmatchedMovies`):** Optional setting to skip creating `.strm` files for VOD entries without a TMDb match.
-- **Catch-up browsing improvements:** XMLTV programme thumbnails, optional air date in programme titles, sortable day folder names ordered newest-first (*Today* at the top), and removal of Jellyfin's auto-generated day-folder Primary collage.
+### Additions & improvements over upstream (firestaerter3/Jellyfin-Xtream-Library)
+- **Automatic & manual ad-skipping (`ChasePlayController` + `chaseplay-osd.js`):** Fetches commercial break timings via `/XtreamLibrary/ChasePlay/{id}/adbreaks` (backed by upstream `/hls/<sid>/adbreaks`, with per-stream caching, stale fallback, and live-edge clamping), renders amber break bands on the seekbar, and either skips breaks automatically with a toast notification or shows a manual **Skip ad** button (controlled by **Enable ad skipping** and **Auto-skip ads** settings).
+- **Direct HLS playback without FFmpeg (`ChasePlayController`):** Finished catch-up programmes, in-progress start-over (`EVENT` HLS), and Xtream VOD HLS (`/movie/...m3u8`) movies stream directly without FFmpeg remuxing; MediaSource parsing and proxied master playlists select the highest `(height, bandwidth)` video variant while preserving all audio and subtitle tracks.
+- **Chase-Play OSD overlay (`chaseplay-osd.js`):** Localized in 6 languages (`en`, `sk`, `cs`, `de`, `pl`, `hu`); adds a live-edge seekbar indicator, seek clamping, **Start over** / **LIVE** controls (plus synthetic chapters for native clients like Android TV / Chromecast), **Start over** / **Timeshift** buttons during Live TV playback (serialized on-demand loading of today's catch-up folder, TTL retry, visible SPA OSD scoping, normalized GUIDs, and unambiguous matching for M3U channels with stripped leading digits like `24 HD` → `HD`), a cancelable auto-next countdown bar, and a detail-page **Next** button.
+- **On-demand scrubbing trickplay (`CatchupTrickplayManager`):** Generates scrubbing preview tiles on demand for catch-up programmes and HLS VOD movies, with cache pruning, lookahead prefetch, and lowest-bandwidth `#EXT-X-DISCONTINUITY`-safe HLS window slicing.
+- **Archive VOD sync filtering (`SkipUnmatchedMovies`):** Optional setting to skip `.strm` creation for VOD items without a TMDb match.
+- **Catch-up browsing improvements:** XMLTV programme thumbnails, optional air date in titles, sortable day folders ordered newest-first (*Today* at the top), and removal of Jellyfin's auto-generated day-folder Primary collage.
+- **Magio DASH support (from `cvb941/Jellyfin-Xtream-Library`):** DASH live/archive URLs, playback-time DASH probing, best video + all audio selection, and resilient EPG/catch-up caching.
 
 ### Building from source
 ```text
 dotnet build -c Release
 dotnet test -c Release --no-build
+node --test tests/js/*.test.js
 ```
 
 ## cvb941 fork — DASH beta for Jellyfin 12
