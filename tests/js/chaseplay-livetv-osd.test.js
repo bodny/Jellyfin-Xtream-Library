@@ -298,3 +298,49 @@ test('normalizes hyphenated and hyphenless Live TV channel IDs to avoid duplicat
     assert.ok(currentCalls[0].includes(`/channel/${hyphenless}/current`));
     assert.strictEqual(h.visibleOsd.osd.querySelectorAll('.xtream-livetv-btn-start').length, 1);
 });
+
+test('treats native Xtream Live TV HLS master.m3u8 as Live TV instead of chase-play', async () => {
+    const h = createHarness();
+    const channelId = '27c29726169e06de6f86f9d68588935e';
+    const liveUrl = 'http://jellyfin.local/XtreamLibrary/ChasePlay/xtream_live_xtream_4044/master.m3u8';
+    h.routes.push({
+        match: `/Items/${channelId}/PlaybackInfo`,
+        body: {
+            MediaSources: [{
+                Id: 'xtream_live_xtream_4044',
+                IsInfiniteStream: true,
+                TranscodingUrl: '/XtreamLibrary/ChasePlay/xtream_live_xtream_4044/master.m3u8',
+            }],
+        },
+    });
+    h.routes.push({
+        match: `/XtreamLibrary/ChasePlay/channel/${channelId}/current`,
+        body: {
+            channelItemId: channelId,
+            channelName: 'Markíza',
+            current: { itemId: 'f6c5a3f2519cab5feb98bfdf500a70a9', name: 'Fantastické zvery', elapsedSeconds: 7814, runtimeSeconds: 9000 },
+        },
+    });
+
+    h.routes.push({
+        match: '/XtreamLibrary/ChasePlay/xtream_live_xtream_4044/master.m3u8',
+        body: '#EXTM3U\n',
+    });
+
+    await h.window.fetch(`http://jellyfin.local/Items/${channelId}/PlaybackInfo`);
+    await h.flush();
+
+    // Simulate hls.js fetching the live master playlist (must not call activateChase/clearLiveTv).
+    await h.window.fetch(liveUrl);
+    await h.flush();
+
+    h.video.currentSrc = liveUrl;
+    await h.tick();
+
+    const currentCalls = h.fetchCalls.filter((u) => u.includes(`/XtreamLibrary/ChasePlay/channel/${channelId}/current`));
+    const chaseInfoCalls = h.fetchCalls.filter((u) => u.includes('/xtream_live_xtream_4044/info'));
+    assert.strictEqual(currentCalls.length, 1, `expected 1 current-programme fetch, got ${currentCalls.length}`);
+    assert.strictEqual(chaseInfoCalls.length, 0, `must not fetch chase-play info for Live TV: ${chaseInfoCalls.join(', ')}`);
+    assert.strictEqual(h.visibleOsd.osd.querySelectorAll('.xtream-livetv-btn-start').length, 1);
+    assert.strictEqual(h.visibleOsd.osd.querySelectorAll('.xtream-livetv-btn-timeshift').length, 1);
+});

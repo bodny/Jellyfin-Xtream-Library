@@ -322,12 +322,19 @@
         return svg;
     }
 
+    function isLiveTvChaseId(id) {
+        return typeof id === 'string' && id.indexOf('xtream_live_') === 0;
+    }
+
     function extractChaseId(url) {
         if (!url) {
             return '';
         }
         var match = CHASE_ID_RE.exec(String(url));
-        return match ? match[1] : '';
+        if (!match || isLiveTvChaseId(match[1])) {
+            return '';
+        }
+        return match[1];
     }
 
     function extractVodId(url) {
