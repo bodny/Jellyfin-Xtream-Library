@@ -346,6 +346,10 @@
         return match ? match[1] : '';
     }
 
+    function normalizeItemId(id) {
+        return id ? String(id).replace(/-/g, '').toLowerCase() : '';
+    }
+
     function extractVideoLiveId(url) {
         if (!url) {
             return '';
@@ -532,7 +536,10 @@
         if (activeChase && activeChase.runtimeSec > 0) {
             return activeChase.runtimeSec;
         }
-        var el = document.querySelector('.videoOsdBottom .osdDuration');
+        var osdRoot = findVisibleOsdRoot();
+        var el = osdRoot && osdRoot.querySelector
+            ? osdRoot.querySelector('.osdDuration')
+            : document.querySelector('.videoOsdBottom .osdDuration');
         return el ? parseDurationText(el.textContent) : 0;
     }
 
@@ -581,19 +588,53 @@
         }
     }
 
+    function isDescendantOf(node, ancestor) {
+        var cur = node;
+        while (cur) {
+            if (cur === ancestor) {
+                return true;
+            }
+            cur = cur.parentNode;
+        }
+        return false;
+    }
+
+    function removeStaleLiveTvButtons(osdRoot) {
+        var classes = [BTN_LIVETV_START_CLASS, BTN_LIVETV_TIMESHIFT_CLASS];
+        for (var c = 0; c < classes.length; c++) {
+            var nodes = document.querySelectorAll('.' + classes[c]);
+            for (var i = 0; i < nodes.length; i++) {
+                if (!osdRoot || !isDescendantOf(nodes[i], osdRoot)) {
+                    if (nodes[i].parentNode) {
+                        nodes[i].parentNode.removeChild(nodes[i]);
+                    }
+                }
+            }
+        }
+    }
+
     function ensureLiveTvButtons() {
         if (!activeLiveTv || !activeLiveTv.current || !activeLiveTv.current.itemId) {
             removeLiveTvButtons();
             return;
         }
-        var btnTarget = document.querySelector('.videoOsdBottom .btnPause') ||
-            document.querySelector('.videoOsdBottom .btnPlay') ||
-            document.querySelector('.videoOsdBottom .btnRewind') ||
-            document.querySelector('.videoOsdBottom .buttons > div') ||
-            document.querySelector('.videoOsdBottom .buttons');
+        var osdRoot = findVisibleOsdRoot();
+        if (!osdRoot) {
+            return;
+        }
+        removeStaleLiveTvButtons(osdRoot);
+        var scope = osdRoot.querySelector ? osdRoot : document;
+        var btnTarget = scope.querySelector('.btnPause') ||
+            scope.querySelector('.btnPlay') ||
+            scope.querySelector('.btnRewind') ||
+            scope.querySelector('.buttons > div') ||
+            scope.querySelector('.buttons');
         var container = null;
         if (btnTarget) {
-            container = btnTarget.classList && (btnTarget.classList.contains('buttons') || btnTarget.parentNode.classList.contains('buttons'))
+            var parentHasButtons = btnTarget.parentNode &&
+                btnTarget.parentNode.classList &&
+                btnTarget.parentNode.classList.contains('buttons');
+            container = btnTarget.classList && (btnTarget.classList.contains('buttons') || parentHasButtons)
                 ? btnTarget
                 : btnTarget.parentNode;
         }
@@ -832,8 +873,10 @@
     }
 
     function ensureOsdButtons(video, liveSec) {
-        var btnRewind = document.querySelector('.videoOsdBottom .btnRewind');
-        var btnFastForward = document.querySelector('.videoOsdBottom .btnFastForward');
+        var osdRoot = findVisibleOsdRoot();
+        var scope = osdRoot && osdRoot.querySelector ? osdRoot : document;
+        var btnRewind = scope.querySelector('.btnRewind');
+        var btnFastForward = scope.querySelector('.btnFastForward');
         if (!btnRewind && !btnFastForward) {
             return;
         }
@@ -994,18 +1037,23 @@
     }
 
     function isLiveTvRejected(id) {
-        var until = rejectedLiveTvIds[id];
+        var key = normalizeItemId(id);
+        if (!key) {
+            return false;
+        }
+        var until = rejectedLiveTvIds[key];
         if (!until) {
             return false;
         }
         if (Date.now() < until) {
             return true;
         }
-        delete rejectedLiveTvIds[id];
+        delete rejectedLiveTvIds[key];
         return false;
     }
 
-    function activateLiveTv(itemId, retryCount) {
+    function activateLiveTv(rawItemId, retryCount) {
+        var itemId = normalizeItemId(rawItemId);
         if (!itemId || !window.fetch) {
             return;
         }
@@ -1249,7 +1297,7 @@
             }
             return;
         }
-        var liveVidId = extractVideoLiveId(src);
+        var liveVidId = normalizeItemId(extractVideoLiveId(src));
         if (liveVidId && !isLiveTvRejected(liveVidId)) {
             if (!activeLiveTv || activeLiveTv.channelItemId !== liveVidId) {
                 activateLiveTv(liveVidId);
@@ -1286,7 +1334,7 @@
         }
         clearChase();
         clearVod();
-        var itemId = extractPlaybackInfoItemId(url);
+        var itemId = normalizeItemId(extractPlaybackInfoItemId(url));
         if (itemId && data.MediaSources[0] && data.MediaSources[0].IsInfiniteStream === true) {
             delete rejectedLiveTvIds[itemId];
             activateLiveTv(itemId);
@@ -1422,7 +1470,7 @@
             adState.fetchedAt = Date.now();
             adState.nextFetchAt = adState.fetchedAt + intervalMs;
             updateOverlay();
-        }).catch(function () {
+        }).catch(function (err) {
             // Keep any previously fetched intervals; retry after the retry interval.
         });
     }
@@ -1482,7 +1530,10 @@
         }
 
         var container = null;
-        var slider = document.querySelector('.videoOsdBottom .osdPositionSlider');
+        var osdRoot = findVisibleOsdRoot();
+        var slider = osdRoot && osdRoot.querySelector
+            ? osdRoot.querySelector('.osdPositionSlider')
+            : document.querySelector('.videoOsdBottom .osdPositionSlider');
         if (slider) {
             container = findSliderContainer(slider);
         }
@@ -1705,6 +1756,22 @@
         return false;
     }
 
+    function findVisibleOsdRoot() {
+        var list = document.querySelectorAll ? document.querySelectorAll('.videoOsdBottom') : [];
+        for (var i = 0; i < list.length; i++) {
+            var el = list[i];
+            if (!isElementInHiddenView(el) && (!el.style || el.style.display !== 'none')) {
+                return el;
+            }
+        }
+        for (var j = 0; j < list.length; j++) {
+            if (!isElementInHiddenView(list[j])) {
+                return list[j];
+            }
+        }
+        return document.querySelector('.videoOsdBottom');
+    }
+
     function findVisibleDetailButtons() {
         var list = document.querySelectorAll('.mainDetailButtons');
         for (var i = 0; i < list.length; i++) {
@@ -1851,7 +1918,10 @@
         var liveSec = getLiveEdgeSeconds(video);
         ensureNextBar(video, runtimeSec, liveSec);
 
-        var slider = document.querySelector('.videoOsdBottom .osdPositionSlider');
+        var osdRoot = findVisibleOsdRoot();
+        var slider = osdRoot && osdRoot.querySelector
+            ? osdRoot.querySelector('.osdPositionSlider')
+            : document.querySelector('.videoOsdBottom .osdPositionSlider');
         var container = findSliderContainer(slider);
         if (!slider || !container || !(runtimeSec > 0) || !(liveSec > 0)) {
             var old = document.querySelector('.' + OVERLAY_CLASS);
