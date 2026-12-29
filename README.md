@@ -19,15 +19,19 @@ This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.c
 
 ### Installation & setup
 
-1. **Build & install manually (Jellyfin 12 / .NET 10):**
+1. **Install via Jellyfin Plugin Repository (Jellyfin 12 / .NET 10):**
+   Add this repository URL in **Dashboard → Plugins → Repositories**, install **Xtream Library**, and restart Jellyfin:
+   ```text
+   https://raw.githubusercontent.com/bodny/Jellyfin-Xtream-Library/main/repository.json
+   ```
+
+   *Alternatively, build & install manually from source:*
    ```text
    git clone https://github.com/bodny/Jellyfin-Xtream-Library.git
    cd Jellyfin-Xtream-Library
    dotnet build Jellyfin.Xtream.Library/Jellyfin.Xtream.Library.csproj -c Release
    ```
-   Copy `Jellyfin.Xtream.Library/bin/Release/net10.0/Jellyfin.Xtream.Library.dll` into Jellyfin's plugin directory (e.g. `<jellyfin-config>/data/plugins/XtreamLibrary_2.0.44.0/Jellyfin.Xtream.Library.dll`, or overwrite the DLL inside an existing `XtreamLibrary_*` folder) and restart Jellyfin.
-
-   *(Note: `repository.json` in this fork still points to `cvb941`'s `v2.0.20.3` release until a release archive is published on this fork.)*
+   Copy `Jellyfin.Xtream.Library/bin/Release/net10.0/Jellyfin.Xtream.Library.dll` into Jellyfin's plugin directory (e.g. `<jellyfin-config>/data/plugins/XtreamLibrary_2.0.44.1/Jellyfin.Xtream.Library.dll`, or overwrite the DLL inside an existing `XtreamLibrary_*` folder) and restart Jellyfin.
 
 2. **Recommended Magio (`magiogo-iptv-server`) configuration:**
    - Disable the separate **Jellyfin Xtream** plugin if installed (both register a channel named `Xtream Catch-up`).
