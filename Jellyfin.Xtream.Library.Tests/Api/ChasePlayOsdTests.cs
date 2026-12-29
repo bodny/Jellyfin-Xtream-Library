@@ -860,6 +860,7 @@ public class ChasePlayOsdTests
     {
         var hlsMovieId = "vod-movie-hls-" + Guid.NewGuid().ToString("N");
         var unprobedMovieId = "vod-movie-unprobed-" + Guid.NewGuid().ToString("N");
+        var strmMovieId = "vod-movie-strm-" + Guid.NewGuid().ToString("N");
         var mp4MovieId = "vod-movie-mp4-" + Guid.NewGuid().ToString("N");
         var otherHlsId = "vod-other-hls-" + Guid.NewGuid().ToString("N");
 
@@ -878,6 +879,14 @@ public class ChasePlayOsdTests
             IsInfiniteStream = false,
             Path = "http://127.0.0.1:5050/movie/u/p/67890.m3u8",
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
+        };
+        var strmMovie = new MediaSourceInfo
+        {
+            Id = strmMovieId,
+            Container = "strm",
+            IsInfiniteStream = false,
+            Path = "http://192.168.55.3:5050/movie/magio/magio/77720488.m3u8",
+            RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
         };
         var mp4Movie = new MediaSourceInfo
         {
@@ -898,7 +907,7 @@ public class ChasePlayOsdTests
 
         var response = new PlaybackInfoResponse
         {
-            MediaSources = [hlsMovie, unprobedMovie, mp4Movie, otherHls],
+            MediaSources = [hlsMovie, unprobedMovie, strmMovie, mp4Movie, otherHls],
         };
 
         var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), new ActionDescriptor());
@@ -926,6 +935,11 @@ public class ChasePlayOsdTests
         unprobedMovie.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{unprobedMovieId}/vod.m3u8");
         unprobedMovie.SupportsDirectPlay.Should().BeFalse();
         unprobedMovie.SupportsTranscoding.Should().BeTrue();
+
+        strmMovie.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{strmMovieId}/vod.m3u8");
+        strmMovie.SupportsDirectPlay.Should().BeFalse();
+        strmMovie.SupportsTranscoding.Should().BeTrue();
+        strmMovie.TranscodingSubProtocol.Should().Be(MediaStreamProtocol.hls);
 
         mp4Movie.TranscodingUrl.Should().BeNull();
         otherHls.TranscodingUrl.Should().BeNull();

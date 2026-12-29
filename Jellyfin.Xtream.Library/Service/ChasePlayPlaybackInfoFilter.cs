@@ -50,8 +50,9 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
                 bool isCatchupVodHls = !source.IsInfiniteStream
                     && isHlsContainer
                     && source.Path.Contains("/timeshift/", StringComparison.OrdinalIgnoreCase);
+                bool isStrmContainer = string.Equals(source.Container, "strm", StringComparison.OrdinalIgnoreCase);
                 bool isXtreamMovieVodHls = !source.IsInfiniteStream
-                    && (string.IsNullOrEmpty(source.Container) || isHlsContainer)
+                    && (string.IsNullOrEmpty(source.Container) || isHlsContainer || isStrmContainer)
                     && source.Path.Contains("/movie/", StringComparison.OrdinalIgnoreCase);
                 if (!isChasePlay && !isCatchupVodHls && !isXtreamMovieVodHls)
                 {
