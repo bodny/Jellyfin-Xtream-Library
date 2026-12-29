@@ -353,7 +353,7 @@ public class LiveChannelSnapshotTests
         var restored = snapshot.ToChannels();
         restored.Should().NotBeNull();
         restored!.Should().HaveCount(2);
-        restored.Select(c => c.Name).Should().BeEquivalentTo(new[] { "Provider A Channel", "Provider B Channel" });
+        restored!.Select(c => c.Name).Should().BeEquivalentTo(new[] { "Provider A Channel", "Provider B Channel" });
     }
 
     [Fact]

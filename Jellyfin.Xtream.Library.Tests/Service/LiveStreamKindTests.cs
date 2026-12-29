@@ -71,9 +71,10 @@ public class RadioChannelSnapshotTests
 
         var restored = snapshot.ToChannels();
 
-        restored.Should().HaveCount(2);
-        LiveStreamKind.IsRadio(restored.Single(c => c.StreamId == 1).StreamType).Should().BeTrue();
-        LiveStreamKind.IsRadio(restored.Single(c => c.StreamId == 2).StreamType).Should().BeFalse();
+        restored.Should().NotBeNull();
+        restored!.Should().HaveCount(2);
+        LiveStreamKind.IsRadio(restored!.Single(c => c.StreamId == 1).StreamType).Should().BeTrue();
+        LiveStreamKind.IsRadio(restored!.Single(c => c.StreamId == 2).StreamType).Should().BeFalse();
     }
 
     [Fact]

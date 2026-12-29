@@ -498,7 +498,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -589,7 +589,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -621,7 +621,7 @@ public class LiveTvServiceTests
         };
 
         LiveTvService.CountCredentialBearingChannels(channels).Should().Be(2);
-        LiveTvService.CountCredentialBearingChannels(null).Should().Be(0);
+        LiveTvService.CountCredentialBearingChannels(null!).Should().Be(0);
     }
 
     // GitHub #115. The last lines carrying the password after #113 were all catchup-source, a
@@ -763,7 +763,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -808,7 +808,7 @@ public class LiveTvServiceTests
         var catchupOff = MakeCatchupDispatcharrConfig(optIn: true);
         catchupOff.EnableCatchup = false;
         LiveTvService.CountCredentialedCatchupChannels(catchupOff, channels).Should().Be(0);
-        LiveTvService.CountCredentialedCatchupChannels(catchupOff, null).Should().Be(0);
+        LiveTvService.CountCredentialedCatchupChannels(catchupOff, null!).Should().Be(0);
     }
 
     [Fact]
