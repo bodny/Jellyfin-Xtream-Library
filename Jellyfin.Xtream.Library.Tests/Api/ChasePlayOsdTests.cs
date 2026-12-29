@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using Jellyfin.Data.Enums;
 using Jellyfin.Xtream.Library.Api;
+using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Service;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
@@ -1094,6 +1095,35 @@ public class ChasePlayOsdTests
 
         const string single = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1300000\nvideo/0.m3u8\n";
         ChasePlayController.SelectBestVideoVariant(single).Should().Be(single);
+    }
+
+    [Fact]
+    public void MatchCatchupChannelByName_MatchesM3uStrippedLeadingDigitsWhenUnambiguous()
+    {
+        var single = new[]
+        {
+            new LiveStreamInfo { ProviderIndex = 0, StreamId = 4099, Name = "Jednotka HD" },
+            new LiveStreamInfo { ProviderIndex = 0, StreamId = 4516, Name = "24 HD" },
+        };
+
+        ChasePlayController.MatchCatchupChannelByName("HD", single, config: null)
+            .Should().Be((0, 4516));
+
+        var tvChannels = new[]
+        {
+            new LiveTvChannel { Id = Guid.NewGuid(), Name = "Jednotka HD" },
+            new LiveTvChannel { Id = Guid.NewGuid(), Name = "HD" },
+        };
+        ChasePlayController.MatchLiveTvChannelByName(single[1], tvChannels, config: null)
+            .Should().BeSameAs(tvChannels[1]);
+
+        var ambiguous = new[]
+        {
+            new LiveStreamInfo { ProviderIndex = 0, StreamId = 4516, Name = "24 HD" },
+            new LiveStreamInfo { ProviderIndex = 0, StreamId = 4517, Name = "360 HD" },
+        };
+        ChasePlayController.MatchCatchupChannelByName("HD", ambiguous, config: null)
+            .Should().BeNull();
     }
 
     private sealed class StubMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler

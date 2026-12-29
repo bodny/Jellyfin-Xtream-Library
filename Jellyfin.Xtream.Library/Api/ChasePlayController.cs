@@ -28,6 +28,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Service;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
@@ -58,6 +59,7 @@ public class ChasePlayController : ControllerBase
     private static readonly ConcurrentDictionary<(int ProviderIndex, int StreamId), SemaphoreSlim> _catchupLoadLocks = new();
     private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _leadingNumberRegex = new(@"^\d+\s+", RegexOptions.Compiled);
     private static readonly Regex _hlsBandwidthRegex = new(@"BANDWIDTH=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _hlsResolutionRegex = new(@"RESOLUTION=(\d+)x(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _hlsSessionIdRegex = new(@"/hls/([0-9a-fA-F]{32})/", RegexOptions.Compiled);
@@ -769,6 +771,95 @@ public class ChasePlayController : ControllerBase
         }
     }
 
+    private static string StripLeadingChannelNumber(string? name)
+        => string.IsNullOrWhiteSpace(name) ? string.Empty : _leadingNumberRegex.Replace(name.Trim(), string.Empty).Trim();
+
+    internal static (int ProviderIndex, int StreamId)? MatchCatchupChannelByName(
+        string? tvChannelName,
+        IEnumerable<LiveStreamInfo> channels,
+        PluginConfiguration? config)
+    {
+        var rawTarget = tvChannelName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(rawTarget))
+        {
+            return null;
+        }
+
+        var normalizedTarget = NormalizeChannelName(rawTarget);
+        var strippedMatches = new List<(int ProviderIndex, int StreamId)>();
+
+        foreach (var ch in channels)
+        {
+            var rawName = ch.Name?.Trim() ?? string.Empty;
+            var cleaned = (config is not null
+                ? ChannelNameCleaner.CleanChannelName(rawName, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
+                : ch.Name)?.Trim() ?? string.Empty;
+
+            if (!string.IsNullOrEmpty(normalizedTarget)
+                && (string.Equals(NormalizeChannelName(cleaned), normalizedTarget, StringComparison.Ordinal)
+                    || string.Equals(NormalizeChannelName(rawName), normalizedTarget, StringComparison.Ordinal)))
+            {
+                return (ch.ProviderIndex, ch.StreamId);
+            }
+
+            // Jellyfin's M3uParser strips leading digits from names like "24 HD" -> "HD".
+            // Allow matching when exactly one catch-up channel reduces to the same name.
+            var strippedRaw = _leadingNumberRegex.IsMatch(rawName) ? StripLeadingChannelNumber(rawName) : string.Empty;
+            var strippedCleaned = _leadingNumberRegex.IsMatch(cleaned) ? StripLeadingChannelNumber(cleaned) : string.Empty;
+            if ((!string.IsNullOrEmpty(strippedRaw) && string.Equals(strippedRaw, rawTarget, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(strippedCleaned) && string.Equals(strippedCleaned, rawTarget, StringComparison.OrdinalIgnoreCase)))
+            {
+                var key = (ch.ProviderIndex, ch.StreamId);
+                if (!strippedMatches.Contains(key))
+                {
+                    strippedMatches.Add(key);
+                }
+            }
+        }
+
+        return strippedMatches.Count == 1 ? strippedMatches[0] : null;
+    }
+
+    internal static LiveTvChannel? MatchLiveTvChannelByName(
+        LiveStreamInfo match,
+        IReadOnlyList<LiveTvChannel> tvChannels,
+        PluginConfiguration? config)
+    {
+        var rawName = match.Name?.Trim() ?? string.Empty;
+        var cleaned = (config is not null
+            ? ChannelNameCleaner.CleanChannelName(rawName, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
+            : match.Name)?.Trim() ?? string.Empty;
+        var normCleaned = NormalizeChannelName(cleaned);
+        var normRaw = NormalizeChannelName(rawName);
+
+        var exact = tvChannels.FirstOrDefault(tc =>
+        {
+            var normTv = NormalizeChannelName(tc.Name);
+            return string.Equals(normTv, normCleaned, StringComparison.Ordinal)
+                || string.Equals(normTv, normRaw, StringComparison.Ordinal);
+        });
+        if (exact is not null)
+        {
+            return exact;
+        }
+
+        var strippedRaw = _leadingNumberRegex.IsMatch(rawName) ? StripLeadingChannelNumber(rawName) : string.Empty;
+        var strippedCleaned = _leadingNumberRegex.IsMatch(cleaned) ? StripLeadingChannelNumber(cleaned) : string.Empty;
+        if (string.IsNullOrEmpty(strippedRaw) && string.IsNullOrEmpty(strippedCleaned))
+        {
+            return null;
+        }
+
+        var fallbackMatches = tvChannels.Where(tc =>
+        {
+            var tvName = tc.Name?.Trim() ?? string.Empty;
+            return (!string.IsNullOrEmpty(strippedRaw) && string.Equals(tvName, strippedRaw, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(strippedCleaned) && string.Equals(tvName, strippedCleaned, StringComparison.OrdinalIgnoreCase));
+        }).ToList();
+
+        return fallbackMatches.Count == 1 ? fallbackMatches[0] : null;
+    }
+
     private static string? DecodeDeviceId(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
@@ -1080,27 +1171,14 @@ public class ChasePlayController : ControllerBase
             return null;
         }
 
-        var normalizedTarget = NormalizeChannelName(tvChannel.Name);
-        if (string.IsNullOrEmpty(normalizedTarget))
+        if (string.IsNullOrWhiteSpace(tvChannel.Name))
         {
             return null;
         }
 
         var config = Plugin.Instance?.Configuration;
         var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var ch in channels)
-        {
-            var cleaned = config is not null
-                ? ChannelNameCleaner.CleanChannelName(ch.Name, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
-                : ch.Name;
-            if (string.Equals(NormalizeChannelName(cleaned), normalizedTarget, StringComparison.Ordinal)
-                || string.Equals(NormalizeChannelName(ch.Name), normalizedTarget, StringComparison.Ordinal))
-            {
-                return (ch.ProviderIndex, ch.StreamId);
-            }
-        }
-
-        return null;
+        return MatchCatchupChannelByName(tvChannel.Name, channels, config);
     }
 
     private async Task<LiveTvChannel?> FindLiveTvChannelForStreamAsync(int providerIndex, int streamId, CancellationToken cancellationToken)
@@ -1138,18 +1216,7 @@ public class ChasePlayController : ControllerBase
         }
 
         var config = Plugin.Instance?.Configuration;
-        var cleaned = config is not null
-            ? ChannelNameCleaner.CleanChannelName(match.Name, config.ChannelRemoveTerms, config.EnableChannelNameCleaning)
-            : match.Name;
-        var normCleaned = NormalizeChannelName(cleaned);
-        var normRaw = NormalizeChannelName(match.Name);
-
-        return tvChannels.FirstOrDefault(tc =>
-        {
-            var normTv = NormalizeChannelName(tc.Name);
-            return string.Equals(normTv, normCleaned, StringComparison.Ordinal)
-                || string.Equals(normTv, normRaw, StringComparison.Ordinal);
-        });
+        return MatchLiveTvChannelByName(match, tvChannels, config);
     }
 
     private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds, bool IsLive);
