@@ -317,6 +317,35 @@ public class ChasePlayAdBreaksTests
     }
 
     [Fact]
+    public async Task GetAdBreaks_PreservesUncertainFlagOnlyForUncertainBlocks()
+    {
+        var id = NewRouteId();
+        var upstream = $"http://127.0.0.1:5050/timeshift/u/p/60/2026-12-28:10-00/4044.m3u8";
+        ChasePlayController.Register(id, upstream, null, isLive: true);
+        var payload = $"{{\"enabled\":true,\"adBreaks\":[{{\"start\":100.0,\"end\":165.0}},{{\"start\":1549.0,\"end\":1741.0,\"uncertain\":true}}]}}";
+
+        var controller = CreateController((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url == upstream)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(MasterWithSid(), Encoding.UTF8, "application/vnd.apple.mpegurl"),
+                });
+            }
+
+            return Task.FromResult(Json(payload));
+        });
+
+        using var doc = ParseOk(await controller.GetAdBreaks(id, CancellationToken.None));
+        var breaks = doc.RootElement.GetProperty("adBreaks");
+        breaks.GetArrayLength().Should().Be(2);
+        breaks[0].TryGetProperty("uncertain", out _).Should().BeFalse();
+        breaks[1].GetProperty("uncertain").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
     public void GetOsdScript_ContainsAdSkipSupportAndRemainsWebOsSafe()
     {
         var controller = CreateController((_, _) => Task.FromResult(Json("{}")));

@@ -470,7 +470,9 @@ public class ChasePlayController : ControllerBase
         {
             enabled = data.Enabled,
             autoSkip,
-            adBreaks = data.Intervals.Select(i => new { start = i.Start, end = i.End }).ToArray(),
+            adBreaks = data.Intervals.Select(i => i.Uncertain
+                ? (object)new { start = i.Start, end = i.End, uncertain = true }
+                : new { start = i.Start, end = i.End }).ToArray(),
         });
     }
 
@@ -537,7 +539,9 @@ public class ChasePlayController : ControllerBase
                 var end = endEl.GetDouble();
                 if (double.IsFinite(start) && double.IsFinite(end) && end > start)
                 {
-                    intervals.Add(new AdBreakInterval(start, end));
+                    var uncertain = item.TryGetProperty("uncertain", out var uncertainEl)
+                        && uncertainEl.ValueKind == JsonValueKind.True;
+                    intervals.Add(new AdBreakInterval(start, end, uncertain));
                 }
             }
         }
@@ -1221,7 +1225,7 @@ public class ChasePlayController : ControllerBase
 
     private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds, bool IsLive);
 
-    private sealed record AdBreakInterval(double Start, double End);
+    private sealed record AdBreakInterval(double Start, double End, bool Uncertain = false);
 
     private sealed record CachedAdBreaks(bool Enabled, List<AdBreakInterval> Intervals, string UpstreamUrl, DateTimeOffset FetchedAt);
 }

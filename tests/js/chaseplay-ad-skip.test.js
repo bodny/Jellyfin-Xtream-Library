@@ -549,3 +549,31 @@ test('switching away from catch-up/VOD cleans up ad bands and manual button', as
     assert.strictEqual(bands(h).length, 0, 'bands removed when leaving chase/VOD stream');
     assert.strictEqual(skipButton(h), null, 'manual button removed when leaving chase/VOD stream');
 });
+
+test('uncertain ad breaks never auto-skip, render dashed band, and allow manual skip', async () => {
+    const h = createHarness();
+    h.video.currentSrc = 'http://jellyfin.local/XtreamLibrary/ChasePlay/chase-u/master.m3u8';
+    h.video.currentTime = 1600;
+    addJsonRoute(h, '/XtreamLibrary/ChasePlay/chase-u/adbreaks', {
+        enabled: true,
+        autoSkip: true,
+        adBreaks: [
+            { start: 100, end: 165 },
+            { start: 1549, end: 1741, uncertain: true },
+        ],
+    });
+    addJsonRoute(h, '/XtreamLibrary/ChasePlay/chase-u/info', { runtimeSeconds: 9300 });
+
+    await h.step();
+    assert.strictEqual(h.video.currentTime, 1600, 'uncertain break must not auto-skip even when autoSkip is true');
+    const allBands = bands(h);
+    assert.strictEqual(allBands.length, 2, 'renders both confirmed and uncertain bands');
+    assert.ok(!allBands[0].className.includes('is-uncertain'), 'confirmed band has normal class');
+    assert.ok(allBands[1].className.includes('is-uncertain'), 'uncertain band has is-uncertain class');
+
+    const btn = skipButton(h);
+    assert.ok(btn, 'manual skip button is shown for uncertain break');
+    btn.dispatch('click');
+    await h.flush();
+    assert.ok(Math.abs(h.video.currentTime - 1741.2) < 0.001, 'manual click skips to end of uncertain break');
+});
