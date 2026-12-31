@@ -371,72 +371,36 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         int? videoBitrate = null;
         string videoCodec = "h264";
         string audioCodec = "aac";
-        bool foundVariant = false;
-        int bestHeight = -1;
-        int bestBandwidth = -1;
-
-        foreach (var rawLine in masterPlaylist.Split('\n'))
+        var (_, variants) = HlsMasterPlaylistParser.ParseVideoVariants(masterPlaylist);
+        var bestVariant = HlsMasterPlaylistParser.SelectBest(variants);
+        if (bestVariant is not null)
         {
-            var line = rawLine.Trim();
-            if (line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
+            if (bestVariant.Bandwidth > 0)
             {
-                int? parsedBw = null;
-                var bwMatch = Regex.Match(line, @"BANDWIDTH=(\d+)");
-                if (bwMatch.Success && int.TryParse(bwMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bw))
+                videoBitrate = (int)Math.Min(bestVariant.Bandwidth, int.MaxValue);
+            }
+
+            if (bestVariant.Width > 0 && bestVariant.Height > 0)
+            {
+                width = bestVariant.Width;
+                height = bestVariant.Height;
+            }
+
+            if (!string.IsNullOrEmpty(bestVariant.Codecs))
+            {
+                if (bestVariant.Codecs.Contains("hvc1", StringComparison.OrdinalIgnoreCase)
+                    || bestVariant.Codecs.Contains("hev1", StringComparison.OrdinalIgnoreCase))
                 {
-                    parsedBw = bw;
+                    videoCodec = "hevc";
+                }
+                else if (bestVariant.Codecs.Contains("avc1", StringComparison.OrdinalIgnoreCase))
+                {
+                    videoCodec = "h264";
                 }
 
-                int? parsedW = null;
-                int? parsedH = null;
-                var resMatch = Regex.Match(line, @"RESOLUTION=(\d+)x(\d+)");
-                if (resMatch.Success
-                    && int.TryParse(resMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var w)
-                    && int.TryParse(resMatch.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var h))
+                if (bestVariant.Codecs.Contains("mp4a", StringComparison.OrdinalIgnoreCase))
                 {
-                    parsedW = w;
-                    parsedH = h;
-                }
-
-                int rankH = parsedH ?? 0;
-                int rankBw = parsedBw ?? 0;
-                if (foundVariant && (rankH < bestHeight || (rankH == bestHeight && rankBw <= bestBandwidth)))
-                {
-                    continue;
-                }
-
-                foundVariant = true;
-                bestHeight = rankH;
-                bestBandwidth = rankBw;
-                if (parsedBw.HasValue)
-                {
-                    videoBitrate = parsedBw.Value;
-                }
-
-                if (parsedW.HasValue && parsedH.HasValue)
-                {
-                    width = parsedW.Value;
-                    height = parsedH.Value;
-                }
-
-                var codecsMatch = Regex.Match(line, @"CODECS=""([^""]+)""");
-                if (codecsMatch.Success)
-                {
-                    var codecs = codecsMatch.Groups[1].Value;
-                    if (codecs.Contains("hvc1", StringComparison.OrdinalIgnoreCase)
-                        || codecs.Contains("hev1", StringComparison.OrdinalIgnoreCase))
-                    {
-                        videoCodec = "hevc";
-                    }
-                    else if (codecs.Contains("avc1", StringComparison.OrdinalIgnoreCase))
-                    {
-                        videoCodec = "h264";
-                    }
-
-                    if (codecs.Contains("mp4a", StringComparison.OrdinalIgnoreCase))
-                    {
-                        audioCodec = "aac";
-                    }
+                    audioCodec = "aac";
                 }
             }
         }

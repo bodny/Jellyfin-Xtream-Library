@@ -65,12 +65,9 @@ public class ChasePlayController : ControllerBase
     private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _leadingNumberRegex = new(@"^\d+\s+", RegexOptions.Compiled);
-    private static readonly Regex _hlsBandwidthRegex = new(@"BANDWIDTH=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex _hlsResolutionRegex = new(@"RESOLUTION=(\d+)x(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _hlsSessionIdRegex = new(@"/hls/([0-9a-fA-F]{32})/", RegexOptions.Compiled);
     private static readonly Regex _hlsAbsoluteVariantRegex = new(@"(https?://[^\s""']+)/hls/([0-9a-fA-F]{32})/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly ConcurrentDictionary<string, CachedAdBreaks> _adBreaksCache = new(StringComparer.Ordinal);
-    private static readonly string[] _lineSeparators = new[] { "\r\n", "\n" };
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<ChasePlayController> _logger;
@@ -152,75 +149,22 @@ public class ChasePlayController : ControllerBase
 
     internal static string SelectBestVideoVariant(string masterPlaylist)
     {
-        if (string.IsNullOrEmpty(masterPlaylist))
+        var (lines, variants) = HlsMasterPlaylistParser.ParseVideoVariants(masterPlaylist);
+        if (variants.Count < 2)
         {
             return masterPlaylist;
         }
 
-        var lines = masterPlaylist.Split(_lineSeparators, StringSplitOptions.None);
-        var variantRanges = new List<(int InfIndex, int UriIndex, int Height, long Bandwidth)>();
-        for (int i = 0; i < lines.Length; i++)
-        {
-            var trimmed = lines[i].Trim();
-            if (!trimmed.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            long bw = 0;
-            var bwMatch = _hlsBandwidthRegex.Match(trimmed);
-            if (bwMatch.Success && long.TryParse(bwMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBw))
-            {
-                bw = parsedBw;
-            }
-
-            int h = 0;
-            var resMatch = _hlsResolutionRegex.Match(trimmed);
-            if (resMatch.Success && int.TryParse(resMatch.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedH))
-            {
-                h = parsedH;
-            }
-
-            for (int j = i + 1; j < lines.Length; j++)
-            {
-                var nextTrimmed = lines[j].Trim();
-                if (nextTrimmed.Length == 0 || nextTrimmed.StartsWith('#'))
-                {
-                    continue;
-                }
-
-                variantRanges.Add((i, j, h, bw));
-                i = j;
-                break;
-            }
-        }
-
-        if (variantRanges.Count < 2)
-        {
-            return masterPlaylist;
-        }
-
-        var bestIdx = 0;
-        for (int i = 1; i < variantRanges.Count; i++)
-        {
-            var cur = variantRanges[i];
-            var best = variantRanges[bestIdx];
-            if (cur.Height > best.Height || (cur.Height == best.Height && cur.Bandwidth > best.Bandwidth))
-            {
-                bestIdx = i;
-            }
-        }
-
-        var kept = variantRanges[bestIdx];
+        var kept = HlsMasterPlaylistParser.SelectBest(variants)!;
         var skip = new bool[lines.Length];
-        for (int i = 0; i < variantRanges.Count; i++)
+        for (int i = 0; i < variants.Count; i++)
         {
-            if (i == bestIdx)
+            if (ReferenceEquals(variants[i], kept))
             {
                 continue;
             }
 
-            for (int k = variantRanges[i].InfIndex; k <= variantRanges[i].UriIndex; k++)
+            for (int k = variants[i].StreamInfLineIndex; k <= variants[i].UriLineIndex; k++)
             {
                 skip[k] = true;
             }

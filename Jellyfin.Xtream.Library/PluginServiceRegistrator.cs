@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System.Linq;
+using System.Net.Http;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Tasks;
@@ -110,7 +111,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
                     sp.GetRequiredService<IMediaEncoder>(),
                     sp.GetRequiredService<IApplicationPaths>(),
                     sp.GetRequiredService<CatchupEpgCache>(),
-                    sp.GetRequiredService<ILogger<CatchupTrickplayManager>>());
+                    sp.GetRequiredService<ILogger<CatchupTrickplayManager>>(),
+                    sp.GetRequiredService<IHttpClientFactory>());
             },
             existing.Lifetime));
     }

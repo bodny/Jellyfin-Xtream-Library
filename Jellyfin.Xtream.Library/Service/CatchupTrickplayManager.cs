@@ -54,7 +54,6 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private const int ExtractionTimeoutMs = 25000;
     private static readonly long CleanupIntervalTicks = TimeSpan.FromHours(6).Ticks;
     private static readonly long HlsPlaylistCacheTtlTicks = TimeSpan.FromMinutes(5).Ticks;
-    private static readonly Regex BandwidthRegex = new(@"BANDWIDTH=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex MapUriRegex = new(@"URI=""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly string[] LineSeparators = new[] { "\r\n", "\n" };
 
@@ -69,7 +68,8 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private readonly SemaphoreSlim _ffmpegGate = new(MaxConcurrentExtractions, MaxConcurrentExtractions);
     private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _inFlight = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (long MtimeTicks, string? Url)> _strmUrlCache = new(StringComparer.Ordinal);
-    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private readonly IHttpClientFactory? _httpClientFactory;
+    private readonly HttpClient? _fallbackHttpClient;
     private readonly ConcurrentDictionary<string, (long FetchedUtcTicks, IReadOnlyList<HlsSegmentEntry> Segments)> _hlsPlaylistCache = new(StringComparer.Ordinal);
     private long _lastCleanupUtcTicks;
 
@@ -82,13 +82,15 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     /// <param name="applicationPaths">The Jellyfin application paths.</param>
     /// <param name="epgCache">The catch-up EPG cache.</param>
     /// <param name="logger">The logger instance.</param>
+    /// <param name="httpClientFactory">The HTTP client factory used for HLS playlist lookups.</param>
     public CatchupTrickplayManager(
         ITrickplayManager inner,
         ILibraryManager libraryManager,
         IMediaEncoder mediaEncoder,
         IApplicationPaths applicationPaths,
         CatchupEpgCache epgCache,
-        ILogger<CatchupTrickplayManager> logger)
+        ILogger<CatchupTrickplayManager> logger,
+        IHttpClientFactory httpClientFactory)
         : this(
             inner,
             libraryManager,
@@ -97,7 +99,8 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             epgCache,
             logger,
             () => Plugin.Instance.Configuration,
-            null)
+            null,
+            httpClientFactory)
     {
     }
 
@@ -109,7 +112,8 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         CatchupEpgCache epgCache,
         ILogger<CatchupTrickplayManager> logger,
         Func<PluginConfiguration> getConfig,
-        Func<string, string, int, int, string, CancellationToken, Task<bool>>? tileGenerator)
+        Func<string, string, int, int, string, CancellationToken, Task<bool>>? tileGenerator,
+        IHttpClientFactory? httpClientFactory = null)
     {
         _inner = inner;
         _libraryManager = libraryManager;
@@ -119,6 +123,8 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         _logger = logger;
         _getConfig = getConfig;
         _tileGenerator = tileGenerator ?? ExtractTileWithFfmpegAsync;
+        _httpClientFactory = httpClientFactory;
+        _fallbackHttpClient = httpClientFactory is null ? new HttpClient { Timeout = TimeSpan.FromSeconds(10) } : null;
     }
 
     /// <inheritdoc />
@@ -236,53 +242,15 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        _httpClient.Dispose();
+        _fallbackHttpClient?.Dispose();
         _ffmpegGate.Dispose();
     }
 
     internal static Uri? SelectLowestBandwidthVariant(string masterPlaylist, Uri baseUri)
     {
-        if (string.IsNullOrEmpty(masterPlaylist))
-        {
-            return null;
-        }
-
-        var lines = masterPlaylist.Split(LineSeparators, StringSplitOptions.None);
-        long bestBandwidth = long.MaxValue;
-        string? bestUri = null;
-        for (int i = 0; i < lines.Length; i++)
-        {
-            var line = lines[i].Trim();
-            if (!line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var bwMatch = BandwidthRegex.Match(line);
-            var bw = bwMatch.Success && long.TryParse(bwMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBw)
-                ? parsedBw
-                : long.MaxValue;
-
-            for (int j = i + 1; j < lines.Length; j++)
-            {
-                var next = lines[j].Trim();
-                if (next.Length == 0 || next.StartsWith('#'))
-                {
-                    continue;
-                }
-
-                if (bestUri is null || bw < bestBandwidth)
-                {
-                    bestBandwidth = bw;
-                    bestUri = next;
-                }
-
-                i = j;
-                break;
-            }
-        }
-
-        return bestUri is not null ? new Uri(baseUri, bestUri) : null;
+        var (_, variants) = HlsMasterPlaylistParser.ParseVideoVariants(masterPlaylist);
+        var best = HlsMasterPlaylistParser.SelectLowestBandwidth(variants);
+        return best is not null ? new Uri(baseUri, best.Uri) : null;
     }
 
     internal static List<HlsSegmentEntry> ParseHlsMediaSegments(string mediaPlaylist, Uri baseUri)
@@ -996,7 +964,14 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             }
             else
             {
-                using var masterResp = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var ownedClient = _httpClientFactory?.CreateClient();
+                var httpClient = ownedClient ?? _fallbackHttpClient!;
+                if (ownedClient is not null)
+                {
+                    ownedClient.Timeout = TimeSpan.FromSeconds(10);
+                }
+
+                using var masterResp = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (!masterResp.IsSuccessStatusCode)
                 {
                     return null;
@@ -1007,7 +982,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
                 var lowestVariant = SelectLowestBandwidthVariant(body, effectiveUri);
                 if (lowestVariant is not null)
                 {
-                    using var mediaResp = await _httpClient.GetAsync(lowestVariant, cancellationToken).ConfigureAwait(false);
+                    using var mediaResp = await httpClient.GetAsync(lowestVariant, cancellationToken).ConfigureAwait(false);
                     if (!mediaResp.IsSuccessStatusCode)
                     {
                         return null;
