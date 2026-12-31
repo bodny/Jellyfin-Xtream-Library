@@ -234,20 +234,25 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
     public async Task VodMovieStrm_ProvidesTrickplayManifestPlaylistAndTileGeneration()
     {
         Directory.CreateDirectory(_tempDir);
-        var strmUrl = "http://127.0.0.1:5050/movie/magio/pass/12345.m3u8";
+        var strmUrl = "http://127.0.0.1:5050/movie/u/p/12345.m3u8";
+        var seriesStrmUrl = "http://127.0.0.1:5050/series/u/p/54321.m3u8";
         var unprobedPath = Path.Combine(_tempDir, "unprobed.strm");
         var probedPath = Path.Combine(_tempDir, "probed.strm");
+        var seriesPath = Path.Combine(_tempDir, "series.strm");
         var mp4Path = Path.Combine(_tempDir, "movie.mp4.strm");
         var otherPath = Path.Combine(_tempDir, "other.strm");
         await File.WriteAllTextAsync(unprobedPath, strmUrl + "\n");
         await File.WriteAllTextAsync(probedPath, strmUrl + "\n");
-        await File.WriteAllTextAsync(mp4Path, "http://127.0.0.1:5050/movie/magio/pass/12345.mp4\n");
+        await File.WriteAllTextAsync(seriesPath, seriesStrmUrl + "\n");
+        await File.WriteAllTextAsync(mp4Path, "http://127.0.0.1:5050/movie/u/p/12345.mp4\n");
         await File.WriteAllTextAsync(otherPath, "http://127.0.0.1:5050/vod/other.m3u8\n");
 
         var unprobedId = Guid.NewGuid();
         var probedId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
         var unprobed = new Video { Id = unprobedId, Path = unprobedPath, RunTimeTicks = null };
         var probed = new Video { Id = probedId, Path = probedPath, RunTimeTicks = 5400 * TimeSpan.TicksPerSecond };
+        var seriesVideo = new Video { Id = seriesId, Path = seriesPath, RunTimeTicks = 1800 * TimeSpan.TicksPerSecond };
         var mp4Video = new Video { Id = Guid.NewGuid(), Path = mp4Path };
         var otherVideo = new Video { Id = Guid.NewGuid(), Path = otherPath };
 
@@ -258,6 +263,7 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         var lib = new Mock<ILibraryManager>();
         lib.Setup(m => m.GetItemById(unprobedId)).Returns(unprobed);
         lib.Setup(m => m.GetItemById(probedId)).Returns(probed);
+        lib.Setup(m => m.GetItemById(seriesId)).Returns(seriesVideo);
 
         var encoder = new Mock<IMediaEncoder>();
         var epgCache = new CatchupEpgCache(new Mock<IXtreamClient>().Object, NullLogger<CatchupEpgCache>.Instance);
@@ -309,7 +315,12 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         Assert.Equal(0, seenOffset);
         Assert.Equal(100, seenDuration);
 
-        // Non-HLS or non-/movie/ .strm delegates to inner manager
+        // Series HLS /series/...m3u8 .strm also gets trickplay manifest
+        var seriesManifest = await sut.GetTrickplayManifest(seriesVideo);
+        var seriesMsId = seriesId.ToString("N", CultureInfo.InvariantCulture);
+        Assert.Equal(180, seriesManifest[seriesMsId][320].ThumbnailCount);
+
+        // Non-HLS or non-/movie/, non-/series/ .strm delegates to inner manager
         Assert.Same(innerManifest, await sut.GetTrickplayManifest(mp4Video));
         Assert.Same(innerManifest, await sut.GetTrickplayManifest(otherVideo));
         inner.Verify(m => m.GetTrickplayManifest(It.IsAny<BaseItem>()), Times.Exactly(2));

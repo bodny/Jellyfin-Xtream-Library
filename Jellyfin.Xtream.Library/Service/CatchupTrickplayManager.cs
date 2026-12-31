@@ -38,7 +38,7 @@ namespace Jellyfin.Xtream.Library.Service;
 
 /// <summary>
 /// Decorates Jellyfin's <see cref="ITrickplayManager"/> to serve on-demand scrubbing preview tiles
-/// for Xtream catch-up programmes and Xtream VOD HLS (<c>/movie/...m3u8</c>) movies while
+/// for Xtream catch-up programmes and Xtream VOD HLS (<c>/movie/...m3u8</c>, <c>/series/...m3u8</c>) streams while
 /// delegating all other items to the built-in manager.
 /// </summary>
 public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
@@ -770,7 +770,8 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
                 if ((line.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                         || line.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                     && line.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
-                    && line.Contains("/movie/", StringComparison.OrdinalIgnoreCase))
+                    && (line.Contains("/movie/", StringComparison.OrdinalIgnoreCase)
+                        || line.Contains("/series/", StringComparison.OrdinalIgnoreCase)))
                 {
                     foundUrl = line;
                 }

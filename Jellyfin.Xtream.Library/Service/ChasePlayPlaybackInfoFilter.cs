@@ -25,7 +25,7 @@ namespace Jellyfin.Xtream.Library.Service;
 
 /// <summary>
 /// Rewrites PlaybackInfo responses for catch-up HLS sources (in-progress EVENT chase-play
-/// and finished VOD timeshift) and Xtream VOD HLS (<c>/movie/...m3u8</c>) movie streams
+/// and finished VOD timeshift) and Xtream VOD HLS (<c>/movie/...m3u8</c>, <c>/series/...m3u8</c>) streams
 /// so clients stream directly via <see cref="ChasePlayController"/> without spawning FFmpeg.
 /// </summary>
 public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
@@ -51,10 +51,11 @@ public class ChasePlayPlaybackInfoFilter : IAsyncResultFilter
                     && isHlsContainer
                     && source.Path.Contains("/timeshift/", StringComparison.OrdinalIgnoreCase);
                 bool isStrmContainer = string.Equals(source.Container, "strm", StringComparison.OrdinalIgnoreCase);
-                bool isXtreamMovieVodHls = !source.IsInfiniteStream
+                bool isXtreamVodHls = !source.IsInfiniteStream
                     && (string.IsNullOrEmpty(source.Container) || isHlsContainer || isStrmContainer)
-                    && source.Path.Contains("/movie/", StringComparison.OrdinalIgnoreCase);
-                if (!isChasePlay && !isCatchupVodHls && !isXtreamMovieVodHls)
+                    && (source.Path.Contains("/movie/", StringComparison.OrdinalIgnoreCase)
+                        || source.Path.Contains("/series/", StringComparison.OrdinalIgnoreCase));
+                if (!isChasePlay && !isCatchupVodHls && !isXtreamVodHls)
                 {
                     continue;
                 }

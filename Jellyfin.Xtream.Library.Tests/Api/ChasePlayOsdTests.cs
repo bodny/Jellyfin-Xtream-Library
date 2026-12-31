@@ -861,6 +861,7 @@ public class ChasePlayOsdTests
         var hlsMovieId = "vod-movie-hls-" + Guid.NewGuid().ToString("N");
         var unprobedMovieId = "vod-movie-unprobed-" + Guid.NewGuid().ToString("N");
         var strmMovieId = "vod-movie-strm-" + Guid.NewGuid().ToString("N");
+        var strmSeriesId = "vod-series-strm-" + Guid.NewGuid().ToString("N");
         var mp4MovieId = "vod-movie-mp4-" + Guid.NewGuid().ToString("N");
         var otherHlsId = "vod-other-hls-" + Guid.NewGuid().ToString("N");
 
@@ -888,6 +889,14 @@ public class ChasePlayOsdTests
             Path = "http://127.0.0.1:5050/movie/u/p/77720488.m3u8",
             RunTimeTicks = 5400 * TimeSpan.TicksPerSecond,
         };
+        var strmSeries = new MediaSourceInfo
+        {
+            Id = strmSeriesId,
+            Container = "strm",
+            IsInfiniteStream = false,
+            Path = "http://127.0.0.1:5050/series/u/p/99887766.m3u8",
+            RunTimeTicks = 1800 * TimeSpan.TicksPerSecond,
+        };
         var mp4Movie = new MediaSourceInfo
         {
             Id = mp4MovieId,
@@ -907,7 +916,7 @@ public class ChasePlayOsdTests
 
         var response = new PlaybackInfoResponse
         {
-            MediaSources = [hlsMovie, unprobedMovie, strmMovie, mp4Movie, otherHls],
+            MediaSources = [hlsMovie, unprobedMovie, strmMovie, strmSeries, mp4Movie, otherHls],
         };
 
         var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), new ActionDescriptor());
@@ -940,6 +949,11 @@ public class ChasePlayOsdTests
         strmMovie.SupportsDirectPlay.Should().BeFalse();
         strmMovie.SupportsTranscoding.Should().BeTrue();
         strmMovie.TranscodingSubProtocol.Should().Be(MediaStreamProtocol.hls);
+
+        strmSeries.TranscodingUrl.Should().Be($"/XtreamLibrary/ChasePlay/{strmSeriesId}/vod.m3u8");
+        strmSeries.SupportsDirectPlay.Should().BeFalse();
+        strmSeries.SupportsTranscoding.Should().BeTrue();
+        strmSeries.TranscodingSubProtocol.Should().Be(MediaStreamProtocol.hls);
 
         mp4Movie.TranscodingUrl.Should().BeNull();
         otherHls.TranscodingUrl.Should().BeNull();
