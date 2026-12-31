@@ -447,4 +447,49 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         Assert.EndsWith(".m3u8", seenUrl!, StringComparison.Ordinal);
         Assert.Equal(string.Empty, seenFormat);
     }
+
+    [Fact]
+    public void BuildSparseSlicedHlsPlaylist_PicksOneSegmentPerIntervalWithDiscontinuities()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        for (int i = 0; i < 30; i++)
+        {
+            sb.AppendLine("#EXTINF:4.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var result = CatchupTrickplayManager.BuildSparseSlicedHlsPlaylist(segments, 0, 100, 10);
+        Assert.NotNull(result);
+        Assert.True(result!.Value.IsSparse);
+        var extInfCount = result.Value.Playlist.Split("#EXTINF:").Length - 1;
+        Assert.Equal(10, extInfCount);
+        Assert.Contains("#EXT-X-DISCONTINUITY", result.Value.Playlist, StringComparison.Ordinal);
+        Assert.Equal(4.0, result.Value.MinSegmentDuration);
+    }
+
+    [Fact]
+    public void BuildSparseSlicedHlsPlaylist_FallsBackToContiguousWhenSegmentsAreLong()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        for (int i = 0; i < 5; i++)
+        {
+            sb.AppendLine("#EXTINF:20.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var result = CatchupTrickplayManager.BuildSparseSlicedHlsPlaylist(segments, 0, 100, 10);
+        Assert.NotNull(result);
+        Assert.False(result!.Value.IsSparse);
+        Assert.DoesNotContain("#EXT-X-DISCONTINUITY", result.Value.Playlist, StringComparison.Ordinal);
+    }
 }

@@ -50,7 +50,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     internal const int DefaultIntervalMs = 10000;
     private const int DefaultVodDurationSeconds = 10800;
     private const int DefaultBandwidth = 80000;
-    private const int MaxConcurrentExtractions = 2;
+    private const int MaxConcurrentExtractions = 4;
     private const int ExtractionTimeoutMs = 25000;
     private static readonly long CleanupIntervalTicks = TimeSpan.FromHours(6).Ticks;
     private static readonly long HlsPlaylistCacheTtlTicks = TimeSpan.FromMinutes(5).Ticks;
@@ -232,6 +232,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             var item = _libraryManager.GetItemById(itemId);
             if (item is not null && TryGetTrickplayTarget(item, out var target))
             {
+                if (_tileGenerator == ExtractTileWithFfmpegAsync)
+                {
+                    SchedulePlaylistWarmup(target);
+                }
+
                 return Task.FromResult<string?>(BuildHlsPlaylist(target.DurationSeconds, apiKey));
             }
         }
@@ -386,6 +391,126 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
         sb.AppendLine("#EXT-X-ENDLIST");
         return sb.ToString();
+    }
+
+    internal static (string Playlist, bool IsSparse, double MinSegmentDuration)? BuildSparseSlicedHlsPlaylist(
+        IReadOnlyList<HlsSegmentEntry> segments,
+        int startOffsetSec,
+        int tileDurationSec,
+        int intervalSec)
+    {
+        if (segments.Count == 0 || tileDurationSec <= 0 || intervalSec <= 0)
+        {
+            return null;
+        }
+
+        var endSec = startOffsetSec + tileDurationSec;
+        var windowIndices = new List<int>();
+        for (int i = 0; i < segments.Count; i++)
+        {
+            var seg = segments[i];
+            if (seg.StartSec + seg.DurationSec > startOffsetSec && seg.StartSec < endSec)
+            {
+                windowIndices.Add(i);
+            }
+        }
+
+        if (windowIndices.Count == 0)
+        {
+            return null;
+        }
+
+        var desiredCount = Math.Max(1, tileDurationSec / intervalSec);
+        if (windowIndices.Count <= desiredCount)
+        {
+            var fallback = BuildSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec);
+            return fallback is not null ? (fallback, false, 0) : null;
+        }
+
+        var pickedIndices = new List<int>(desiredCount);
+        for (int target = startOffsetSec; target < endSec; target += intervalSec)
+        {
+            int? hit = null;
+            for (int w = 0; w < windowIndices.Count; w++)
+            {
+                var idx = windowIndices[w];
+                var seg = segments[idx];
+                if (seg.StartSec + seg.DurationSec > target)
+                {
+                    hit = idx;
+                    break;
+                }
+            }
+
+            if (hit.HasValue && (pickedIndices.Count == 0 || pickedIndices[^1] != hit.Value))
+            {
+                pickedIndices.Add(hit.Value);
+            }
+        }
+
+        if (pickedIndices.Count < desiredCount)
+        {
+            var fallback = BuildSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec);
+            return fallback is not null ? (fallback, false, 0) : null;
+        }
+
+        double maxDur = 1;
+        double minDur = double.MaxValue;
+        foreach (var idx in pickedIndices)
+        {
+            var d = segments[idx].DurationSec;
+            if (d > maxDur)
+            {
+                maxDur = d;
+            }
+
+            if (d > 0 && d < minDur)
+            {
+                minDur = d;
+            }
+        }
+
+        if (minDur == double.MaxValue)
+        {
+            minDur = 2.0;
+        }
+
+        var targetDuration = Math.Max(1, (int)Math.Ceiling(maxDur));
+        var sb = new StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.Append("#EXT-X-TARGETDURATION:").AppendLine(targetDuration.ToString(CultureInfo.InvariantCulture));
+        sb.AppendLine("#EXT-X-MEDIA-SEQUENCE:0");
+        sb.AppendLine("#EXT-X-PLAYLIST-TYPE:VOD");
+
+        string? emittedMap = null;
+        int? prevIdx = null;
+        foreach (var idx in pickedIndices)
+        {
+            var seg = segments[idx];
+            var isDiscontinuous = prevIdx.HasValue
+                && (idx != prevIdx.Value + 1
+                    || seg.HasDiscontinuity
+                    || !string.Equals(seg.InitMapUrl, emittedMap, StringComparison.Ordinal));
+            if (isDiscontinuous)
+            {
+                sb.AppendLine("#EXT-X-DISCONTINUITY");
+            }
+
+            if (seg.InitMapUrl is not null
+                && (isDiscontinuous || !string.Equals(seg.InitMapUrl, emittedMap, StringComparison.Ordinal)))
+            {
+                sb.Append("#EXT-X-MAP:URI=\"").Append(seg.InitMapUrl).AppendLine("\"");
+                emittedMap = seg.InitMapUrl;
+            }
+
+            sb.Append("#EXTINF:").Append(seg.DurationSec.ToString("F6", CultureInfo.InvariantCulture)).AppendLine(",");
+            sb.AppendLine(seg.SegmentUrl);
+            prevIdx = idx;
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        return (sb.ToString(), true, minDur);
     }
 
     internal static TrickplayInfo BuildTrickplayInfo(Guid itemId, int durationSeconds)
@@ -822,20 +947,22 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return false;
         }
 
-        string? slicePath = null;
+        var intervalSec = DefaultIntervalMs / 1000;
+        (string SlicePath, bool IsSparse, double MinSegmentDuration)? slice = null;
         if (string.IsNullOrEmpty(inputFormat))
         {
-            slicePath = await TryWriteHlsSlicePlaylistAsync(
+            slice = await TryWriteHlsSlicePlaylistAsync(
                 url,
                 startOffsetSec,
                 tileDurationSec,
+                intervalSec,
                 $"{outputPath}.slice.m3u8",
                 cancellationToken).ConfigureAwait(false);
         }
 
+        var slicePath = slice?.SlicePath;
         try
         {
-            var intervalSec = DefaultIntervalMs / 1000;
             var psi = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
@@ -847,14 +974,22 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
             psi.ArgumentList.Add("-v");
             psi.ArgumentList.Add("error");
-            if (slicePath is not null)
+            if (slice is not null)
             {
+                psi.ArgumentList.Add("-http_persistent");
+                psi.ArgumentList.Add("1");
+                psi.ArgumentList.Add("-probesize");
+                psi.ArgumentList.Add("65536");
+                psi.ArgumentList.Add("-analyzeduration");
+                psi.ArgumentList.Add("100000");
+                psi.ArgumentList.Add("-threads");
+                psi.ArgumentList.Add("1");
                 psi.ArgumentList.Add("-protocol_whitelist");
                 psi.ArgumentList.Add("file,http,https,tcp,tls,crypto");
                 psi.ArgumentList.Add("-skip_frame");
                 psi.ArgumentList.Add("nokey");
                 psi.ArgumentList.Add("-i");
-                psi.ArgumentList.Add(slicePath);
+                psi.ArgumentList.Add(slice.Value.SlicePath);
             }
             else
             {
@@ -879,14 +1014,32 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             psi.ArgumentList.Add("-an");
             psi.ArgumentList.Add("-sn");
             psi.ArgumentList.Add("-vf");
-            psi.ArgumentList.Add(string.Format(
-                CultureInfo.InvariantCulture,
-                "fps=1/{0},scale={1}:{2},tile={3}x{4}:nb_frames=0",
-                intervalSec,
-                DefaultWidth,
-                DefaultHeight,
-                DefaultTileWidth,
-                DefaultTileHeight));
+            if (slice is { IsSparse: true })
+            {
+                var minGap = Math.Max(1.0, slice.Value.MinSegmentDuration * 0.85);
+                psi.ArgumentList.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "select='eq(n,0)+gte(t-prev_selected_t,{0:F2})',scale={1}:{2},tile={3}x{4}:nb_frames=0",
+                    minGap,
+                    DefaultWidth,
+                    DefaultHeight,
+                    DefaultTileWidth,
+                    DefaultTileHeight));
+                psi.ArgumentList.Add("-fps_mode");
+                psi.ArgumentList.Add("vfr");
+            }
+            else
+            {
+                psi.ArgumentList.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "fps=1/{0},scale={1}:{2},tile={3}x{4}:nb_frames=0",
+                    intervalSec,
+                    DefaultWidth,
+                    DefaultHeight,
+                    DefaultTileWidth,
+                    DefaultTileHeight));
+            }
+
             psi.ArgumentList.Add("-frames:v");
             psi.ArgumentList.Add("1");
             psi.ArgumentList.Add("-q:v");
@@ -940,12 +1093,47 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         }
     }
 
-    private async Task<string?> TryWriteHlsSlicePlaylistAsync(
-        string url,
-        int startOffsetSec,
-        int tileDurationSec,
-        string slicePath,
-        CancellationToken cancellationToken)
+    private void SchedulePlaylistWarmup(TrickplayTarget target)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                string? url = target.DirectUrl;
+                if (url is null && target.CatchupRef is { } reference)
+                {
+                    var config = _getConfig();
+                    if (!string.Equals(config.LiveTvOutputFormat, "m3u8", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    var startUtc = DateTimeOffset.FromUnixTimeSeconds(reference.StartUnix);
+                    var clock = await _epgCache.GetClockAsync(
+                        reference.ProviderIndex,
+                        startUtc,
+                        config.CatchupTimeShiftMinutes,
+                        cts.Token).ConfigureAwait(false);
+                    var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
+                    var minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
+                    url = CatchupUrlBuilder.BuildPlaybackUrl(
+                        baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, "m3u8");
+                }
+
+                if (!string.IsNullOrEmpty(url))
+                {
+                    await GetOrFetchHlsSegmentsAsync(url, cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Best-effort trickplay HLS playlist warmup failed");
+            }
+        });
+    }
+
+    private async Task<IReadOnlyList<HlsSegmentEntry>?> GetOrFetchHlsSegmentsAsync(string url, CancellationToken cancellationToken)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
             || !uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
@@ -953,71 +1141,86 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return null;
         }
 
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (_hlsPlaylistCache.TryGetValue(url, out var cached)
+            && nowTicks - cached.FetchedUtcTicks < HlsPlaylistCacheTtlTicks)
+        {
+            return cached.Segments;
+        }
+
+        using var ownedClient = _httpClientFactory?.CreateClient();
+        var httpClient = ownedClient ?? _fallbackHttpClient!;
+        if (ownedClient is not null)
+        {
+            ownedClient.Timeout = TimeSpan.FromSeconds(10);
+        }
+
+        using var masterResp = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+        if (!masterResp.IsSuccessStatusCode)
+        {
+            return null;
+        }
+
+        var effectiveUri = masterResp.RequestMessage?.RequestUri ?? uri;
+        var body = await masterResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        List<HlsSegmentEntry> segments;
+        var lowestVariant = SelectLowestBandwidthVariant(body, effectiveUri);
+        if (lowestVariant is not null)
+        {
+            using var mediaResp = await httpClient.GetAsync(lowestVariant, cancellationToken).ConfigureAwait(false);
+            if (!mediaResp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var mediaUri = mediaResp.RequestMessage?.RequestUri ?? lowestVariant;
+            var mediaBody = await mediaResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            segments = ParseHlsMediaSegments(mediaBody, mediaUri);
+        }
+        else
+        {
+            segments = ParseHlsMediaSegments(body, effectiveUri);
+        }
+
+        if (segments.Count > 0)
+        {
+            if (_hlsPlaylistCache.Count > 64)
+            {
+                _hlsPlaylistCache.Clear();
+            }
+
+            _hlsPlaylistCache[url] = (nowTicks, segments);
+        }
+
+        return segments;
+    }
+
+    private async Task<(string SlicePath, bool IsSparse, double MinSegmentDuration)?> TryWriteHlsSlicePlaylistAsync(
+        string url,
+        int startOffsetSec,
+        int tileDurationSec,
+        int intervalSec,
+        string slicePath,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            IReadOnlyList<HlsSegmentEntry>? segments = null;
-            var nowTicks = DateTime.UtcNow.Ticks;
-            if (_hlsPlaylistCache.TryGetValue(url, out var cached)
-                && nowTicks - cached.FetchedUtcTicks < HlsPlaylistCacheTtlTicks)
+            var segments = await GetOrFetchHlsSegmentsAsync(url, cancellationToken).ConfigureAwait(false);
+            if (segments is null)
             {
-                segments = cached.Segments;
-            }
-            else
-            {
-                using var ownedClient = _httpClientFactory?.CreateClient();
-                var httpClient = ownedClient ?? _fallbackHttpClient!;
-                if (ownedClient is not null)
-                {
-                    ownedClient.Timeout = TimeSpan.FromSeconds(10);
-                }
-
-                using var masterResp = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
-                if (!masterResp.IsSuccessStatusCode)
-                {
-                    return null;
-                }
-
-                var effectiveUri = masterResp.RequestMessage?.RequestUri ?? uri;
-                var body = await masterResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                var lowestVariant = SelectLowestBandwidthVariant(body, effectiveUri);
-                if (lowestVariant is not null)
-                {
-                    using var mediaResp = await httpClient.GetAsync(lowestVariant, cancellationToken).ConfigureAwait(false);
-                    if (!mediaResp.IsSuccessStatusCode)
-                    {
-                        return null;
-                    }
-
-                    var mediaUri = mediaResp.RequestMessage?.RequestUri ?? lowestVariant;
-                    var mediaBody = await mediaResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                    segments = ParseHlsMediaSegments(mediaBody, mediaUri);
-                }
-                else
-                {
-                    segments = ParseHlsMediaSegments(body, effectiveUri);
-                }
-
-                if (segments.Count > 0)
-                {
-                    if (_hlsPlaylistCache.Count > 64)
-                    {
-                        _hlsPlaylistCache.Clear();
-                    }
-
-                    _hlsPlaylistCache[url] = (nowTicks, segments);
-                }
+                return null;
             }
 
-            var sliced = BuildSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec);
+            var sliced = BuildSparseSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec, intervalSec);
             if (sliced is null)
             {
                 return null;
             }
 
-            await File.WriteAllTextAsync(slicePath, sliced, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
-            return slicePath;
+            await File.WriteAllTextAsync(slicePath, sliced.Value.Playlist, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
+            return (slicePath, sliced.Value.IsSparse, sliced.Value.MinSegmentDuration);
         }
-        catch (Exception ex) when (ex is HttpRequestException or UriFormatException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or UriFormatException or IOException or OperationCanceledException)
         {
             _logger.LogDebug(ex, "Could not build sliced HLS playlist for trickplay {Url}", StreamUrlRedactor.Redact(url));
             return null;

@@ -31,7 +31,7 @@ This is a custom personal fork ([bodny/Jellyfin-Xtream-Library](https://github.c
    cd Jellyfin-Xtream-Library
    dotnet build Jellyfin.Xtream.Library/Jellyfin.Xtream.Library.csproj -c Release
    ```
-   Copy `Jellyfin.Xtream.Library/bin/Release/net10.0/Jellyfin.Xtream.Library.dll` into Jellyfin's plugin directory (e.g. `<jellyfin-config>/data/plugins/XtreamLibrary_2.0.44.4/Jellyfin.Xtream.Library.dll`, or overwrite the DLL inside an existing `XtreamLibrary_*` folder) and restart Jellyfin.
+   Copy `Jellyfin.Xtream.Library/bin/Release/net10.0/Jellyfin.Xtream.Library.dll` into Jellyfin's plugin directory (e.g. `<jellyfin-config>/data/plugins/XtreamLibrary_2.0.44.5/Jellyfin.Xtream.Library.dll`, or overwrite the DLL inside an existing `XtreamLibrary_*` folder) and restart Jellyfin.
 
 2. **Recommended Magio ([`magiogo-iptv-server`](https://github.com/cvb941/magiogo-iptv-server)) configuration:**
    - Disable the separate **Jellyfin Xtream** plugin if installed (both register a channel named `Xtream Catch-up`).
