@@ -23,9 +23,20 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_tempDir))
+        for (int attempt = 0; attempt < 5 && Directory.Exists(_tempDir); attempt++)
         {
-            Directory.Delete(_tempDir, recursive: true);
+            try
+            {
+                Directory.Delete(_tempDir, recursive: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < 4)
+                {
+                    Thread.Sleep(20);
+                }
+            }
         }
     }
 

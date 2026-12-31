@@ -72,6 +72,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     private readonly HttpClient? _fallbackHttpClient;
     private readonly ConcurrentDictionary<string, (long FetchedUtcTicks, IReadOnlyList<HlsSegmentEntry> Segments)> _hlsPlaylistCache = new(StringComparer.Ordinal);
     private long _lastCleanupUtcTicks;
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatchupTrickplayManager"/> class.
@@ -247,6 +248,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _fallbackHttpClient?.Dispose();
         _ffmpegGate.Dispose();
     }
@@ -677,8 +683,18 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
     private void SchedulePrefetch(TrickplayTarget target, int index, string tilePath)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             try
             {
                 await GetOrGenerateTileAsync(target, index, tilePath).ConfigureAwait(false);
@@ -838,6 +854,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
     private async Task<string> GenerateTileCachedAsync(TrickplayTarget target, int index, string tilePath)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return tilePath;
+        }
+
         if (File.Exists(tilePath))
         {
             return tilePath;
@@ -846,6 +867,11 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         await _ffmpegGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return tilePath;
+            }
+
             if (File.Exists(tilePath))
             {
                 return tilePath;
