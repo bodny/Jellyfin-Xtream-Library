@@ -393,7 +393,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         return sb.ToString();
     }
 
-    internal static (string Playlist, bool IsSparse, double MinSegmentDuration)? BuildSparseSlicedHlsPlaylist(
+    internal static (string Playlist, bool IsSparse, double MaxSegmentDuration)? BuildSparseSlicedHlsPlaylist(
         IReadOnlyList<HlsSegmentEntry> segments,
         int startOffsetSec,
         int tileDurationSec,
@@ -420,6 +420,16 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return null;
         }
 
+        // Crossing a source discontinuity causes FFmpeg's HLS demuxer to drop sparse frames.
+        for (int w = 1; w < windowIndices.Count; w++)
+        {
+            if (segments[windowIndices[w]].HasDiscontinuity)
+            {
+                var fallback = BuildSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec);
+                return fallback is not null ? (fallback, false, 0) : null;
+            }
+        }
+
         var desiredCount = Math.Max(1, tileDurationSec / intervalSec);
         if (windowIndices.Count <= desiredCount)
         {
@@ -431,14 +441,16 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         for (int target = startOffsetSec; target < endSec; target += intervalSec)
         {
             int? hit = null;
+            var bestDist = double.MaxValue;
             for (int w = 0; w < windowIndices.Count; w++)
             {
                 var idx = windowIndices[w];
                 var seg = segments[idx];
-                if (seg.StartSec + seg.DurationSec > target)
+                var dist = Math.Abs(seg.StartSec - target);
+                if (dist < bestDist)
                 {
+                    bestDist = dist;
                     hit = idx;
-                    break;
                 }
             }
 
@@ -454,8 +466,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             return fallback is not null ? (fallback, false, 0) : null;
         }
 
-        double maxDur = 1;
-        double minDur = double.MaxValue;
+        double maxDur = 0;
         foreach (var idx in pickedIndices)
         {
             var d = segments[idx].DurationSec;
@@ -463,16 +474,12 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             {
                 maxDur = d;
             }
-
-            if (d > 0 && d < minDur)
-            {
-                minDur = d;
-            }
         }
 
-        if (minDur == double.MaxValue)
+        if (maxDur <= 0 || maxDur * 2 >= intervalSec)
         {
-            minDur = 2.0;
+            var fallback = BuildSlicedHlsPlaylist(segments, startOffsetSec, tileDurationSec);
+            return fallback is not null ? (fallback, false, 0) : null;
         }
 
         var targetDuration = Math.Max(1, (int)Math.Ceiling(maxDur));
@@ -510,7 +517,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         }
 
         sb.AppendLine("#EXT-X-ENDLIST");
-        return (sb.ToString(), true, minDur);
+        return (sb.ToString(), true, maxDur);
     }
 
     internal static TrickplayInfo BuildTrickplayInfo(Guid itemId, int durationSeconds)
@@ -949,7 +956,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         }
 
         var intervalSec = DefaultIntervalMs / 1000;
-        (string SlicePath, bool IsSparse, double MinSegmentDuration)? slice = null;
+        (string SlicePath, bool IsSparse, double MaxSegmentDuration)? slice = null;
         if (string.IsNullOrEmpty(inputFormat))
         {
             slice = await TryWriteHlsSlicePlaylistAsync(
@@ -1017,10 +1024,10 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             psi.ArgumentList.Add("-vf");
             if (slice is { IsSparse: true })
             {
-                var minGap = Math.Max(1.0, slice.Value.MinSegmentDuration * 0.85);
+                var minGap = Math.Max(slice.Value.MaxSegmentDuration + 0.5, intervalSec * 0.55);
                 psi.ArgumentList.Add(string.Format(
                     CultureInfo.InvariantCulture,
-                    "select='eq(n,0)+gte(t-prev_selected_t,{0:F2})',scale={1}:{2},tile={3}x{4}:nb_frames=0",
+                    "select='eq(n,0)+gte(abs(t-prev_selected_t),{0:F2})',scale={1}:{2},tile={3}x{4}:nb_frames=0",
                     minGap,
                     DefaultWidth,
                     DefaultHeight,
@@ -1196,7 +1203,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
         return segments;
     }
 
-    private async Task<(string SlicePath, bool IsSparse, double MinSegmentDuration)?> TryWriteHlsSlicePlaylistAsync(
+    private async Task<(string SlicePath, bool IsSparse, double MaxSegmentDuration)?> TryWriteHlsSlicePlaylistAsync(
         string url,
         int startOffsetSec,
         int tileDurationSec,
@@ -1219,7 +1226,7 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
             }
 
             await File.WriteAllTextAsync(slicePath, sliced.Value.Playlist, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
-            return (slicePath, sliced.Value.IsSparse, sliced.Value.MinSegmentDuration);
+            return (slicePath, sliced.Value.IsSparse, sliced.Value.MaxSegmentDuration);
         }
         catch (Exception ex) when (ex is HttpRequestException or UriFormatException or IOException or OperationCanceledException)
         {

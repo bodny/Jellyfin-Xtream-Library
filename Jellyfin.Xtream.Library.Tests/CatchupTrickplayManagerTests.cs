@@ -480,7 +480,63 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         var extInfCount = result.Value.Playlist.Split("#EXTINF:").Length - 1;
         Assert.Equal(10, extInfCount);
         Assert.Contains("#EXT-X-DISCONTINUITY", result.Value.Playlist, StringComparison.Ordinal);
-        Assert.Equal(4.0, result.Value.MinSegmentDuration);
+        Assert.Equal(4.0, result.Value.MaxSegmentDuration);
+        Assert.Contains("p0/2/seg0.m4s", result.Value.Playlist, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildSparseSlicedHlsPlaylist_PicksClosestSegmentStartAndReportsMaxDuration()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        sb.AppendLine("#EXTINF:2.000000,");
+        sb.AppendLine("p0/2/seg0.m4s");
+        for (int i = 1; i < 30; i++)
+        {
+            sb.AppendLine("#EXTINF:4.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var result = CatchupTrickplayManager.BuildSparseSlicedHlsPlaylist(segments, 0, 100, 10);
+        Assert.NotNull(result);
+        Assert.True(result!.Value.IsSparse);
+        Assert.Equal(4.0, result.Value.MaxSegmentDuration);
+        Assert.Contains("p0/2/seg3.m4s", result.Value.Playlist, StringComparison.Ordinal);
+        Assert.DoesNotContain("p0/2/seg2.m4s", result.Value.Playlist, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildSparseSlicedHlsPlaylist_FallsBackToContiguousAcrossSourceDiscontinuity()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:7");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p0/2/init.mp4\"");
+        for (int i = 0; i < 15; i++)
+        {
+            sb.AppendLine("#EXTINF:4.000000,");
+            sb.AppendLine($"p0/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-DISCONTINUITY");
+        sb.AppendLine("#EXT-X-MAP:URI=\"p1/2/init.mp4\"");
+        for (int i = 0; i < 15; i++)
+        {
+            sb.AppendLine("#EXTINF:4.000000,");
+            sb.AppendLine($"p1/2/seg{i}.m4s");
+        }
+
+        sb.AppendLine("#EXT-X-ENDLIST");
+        var segments = CatchupTrickplayManager.ParseHlsMediaSegments(sb.ToString(), new Uri("http://proxy.test/hls/sid/video/2.m3u8"));
+        var result = CatchupTrickplayManager.BuildSparseSlicedHlsPlaylist(segments, 0, 100, 10);
+        Assert.NotNull(result);
+        Assert.False(result!.Value.IsSparse);
+        Assert.Contains("p0/2/init.mp4", result.Value.Playlist, StringComparison.Ordinal);
+        Assert.Contains("p1/2/init.mp4", result.Value.Playlist, StringComparison.Ordinal);
     }
 
     [Fact]
