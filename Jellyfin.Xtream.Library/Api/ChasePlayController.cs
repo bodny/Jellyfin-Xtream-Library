@@ -55,8 +55,13 @@ public class ChasePlayController : ControllerBase
     private const string OsdScriptResourceName = "Jellyfin.Xtream.Library.Configuration.Web.chaseplay-osd.js";
     private const string XtreamPrefix = "xtream_";
 
+    private const int MaxCachedRoutes = 512;
+    private const int MaxCachedAdBreaks = 512;
+    private const int AdBreaksLockStripeCount = 32;
+
     private static readonly ConcurrentDictionary<string, ChasePlayRouteEntry> _routes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<(int ProviderIndex, int StreamId), SemaphoreSlim> _catchupLoadLocks = new();
+    private static readonly SemaphoreSlim[] _adBreaksLockStripes = CreateLockStripes();
     private static readonly Regex _deviceIdRegex = new(@"DeviceId=""?([^"",\s]+)""?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _qualitySuffixRegex = new(@"\s+(?:FHD|UHD|HD|SD|HEVC|4K)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex _leadingNumberRegex = new(@"^\d+\s+", RegexOptions.Compiled);
@@ -65,7 +70,6 @@ public class ChasePlayController : ControllerBase
     private static readonly Regex _hlsSessionIdRegex = new(@"/hls/([0-9a-fA-F]{32})/", RegexOptions.Compiled);
     private static readonly Regex _hlsAbsoluteVariantRegex = new(@"(https?://[^\s""']+)/hls/([0-9a-fA-F]{32})/", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly ConcurrentDictionary<string, CachedAdBreaks> _adBreaksCache = new(StringComparer.Ordinal);
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _adBreaksLocks = new(StringComparer.Ordinal);
     private static readonly string[] _lineSeparators = new[] { "\r\n", "\n" };
 
     private readonly IHttpClientFactory _httpClientFactory;
@@ -127,7 +131,8 @@ public class ChasePlayController : ControllerBase
             double? runtimeSeconds = runTimeTicks is > 0
                 ? runTimeTicks.Value / (double)TimeSpan.TicksPerSecond
                 : null;
-            _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds, isLive);
+            PruneRoutesIfNeeded();
+            _routes[mediaSourceId] = new ChasePlayRouteEntry(upstreamUrl, runtimeSeconds, isLive, DateTimeOffset.UtcNow);
         }
     }
 
@@ -383,10 +388,15 @@ public class ChasePlayController : ControllerBase
             return BuildAdBreaksOk(fresh, autoSkip);
         }
 
-        var gate = _adBreaksLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+        var gate = GetAdBreaksLock(id);
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (_routes.TryGetValue(id, out var latestEntry))
+            {
+                entry = latestEntry;
+            }
+
             if (TryGetFreshAdBreaks(id, entry, out var cached) && cached is not null)
             {
                 return BuildAdBreaksOk(cached, autoSkip);
@@ -394,9 +404,10 @@ public class ChasePlayController : ControllerBase
 
             try
             {
-                var fetched = await FetchAdBreaksFromUpstreamAsync(entry, cancellationToken).ConfigureAwait(false);
+                var fetched = await FetchAdBreaksFromUpstreamAsync(id, entry, cancellationToken).ConfigureAwait(false);
                 if (fetched is not null)
                 {
+                    PruneAdBreaksCacheIfNeeded();
                     _adBreaksCache[id] = fetched;
                     return BuildAdBreaksOk(fetched, autoSkip);
                 }
@@ -476,35 +487,39 @@ public class ChasePlayController : ControllerBase
         });
     }
 
-    private async Task<CachedAdBreaks?> FetchAdBreaksFromUpstreamAsync(ChasePlayRouteEntry entry, CancellationToken cancellationToken)
+    private async Task<CachedAdBreaks?> FetchAdBreaksFromUpstreamAsync(string id, ChasePlayRouteEntry entry, CancellationToken cancellationToken)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
         var token = timeoutCts.Token;
 
         using var client = _httpClientFactory.CreateClient();
-        using var playlistResponse = await client.GetAsync(entry.UpstreamUrl, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
-        if (!playlistResponse.IsSuccessStatusCode)
+        var adBreaksUrl = entry.AdBreaksUrl;
+        if (string.IsNullOrEmpty(adBreaksUrl))
         {
-            _logger.LogWarning("Upstream playlist returned {StatusCode} while resolving ad breaks", (int)playlistResponse.StatusCode);
-            return null;
+            using var playlistResponse = await client.GetAsync(entry.UpstreamUrl, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
+            if (!playlistResponse.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Upstream playlist returned {StatusCode} while resolving ad breaks", (int)playlistResponse.StatusCode);
+                return null;
+            }
+
+            var playlist = await playlistResponse.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var resolved = ResolveAdBreaksUrlFromPlaylist(playlist, entry.UpstreamUrl);
+            if (resolved is null)
+            {
+                if (!_hlsSessionIdRegex.IsMatch(playlist))
+                {
+                    return new CachedAdBreaks(false, new List<AdBreakInterval>(), entry.UpstreamUrl, DateTimeOffset.UtcNow);
+                }
+
+                return null;
+            }
+
+            adBreaksUrl = resolved;
+            CacheResolvedAdBreaksUrl(id, entry.UpstreamUrl, adBreaksUrl);
         }
 
-        var playlist = await playlistResponse.Content.ReadAsStringAsync(token).ConfigureAwait(false);
-        var match = _hlsSessionIdRegex.Match(playlist);
-        if (!match.Success)
-        {
-            return new CachedAdBreaks(false, new List<AdBreakInterval>(), entry.UpstreamUrl, DateTimeOffset.UtcNow);
-        }
-
-        var sid = match.Groups[1].Value;
-        var origin = ResolveAdBreaksOrigin(playlist, sid, entry.UpstreamUrl);
-        if (origin is null)
-        {
-            return null;
-        }
-
-        var adBreaksUrl = origin + "/hls/" + sid + "/adbreaks";
         using var adResponse = await client.GetAsync(adBreaksUrl, HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false);
         if (!adResponse.IsSuccessStatusCode)
         {
@@ -924,7 +939,14 @@ public class ChasePlayController : ControllerBase
                 return StatusCode((int)response.StatusCode);
             }
 
-            var content = SelectBestVideoVariant(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+            var rawPlaylist = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var resolvedAdBreaksUrl = ResolveAdBreaksUrlFromPlaylist(rawPlaylist, entry.UpstreamUrl);
+            if (resolvedAdBreaksUrl is not null)
+            {
+                CacheResolvedAdBreaksUrl(id, entry.UpstreamUrl, resolvedAdBreaksUrl);
+            }
+
+            var content = SelectBestVideoVariant(rawPlaylist);
             Response.Headers.CacheControl = "no-cache";
             if (includeRuntimeHeader && entry.IsLive && entry.RuntimeSeconds is > 0)
             {
@@ -1223,7 +1245,79 @@ public class ChasePlayController : ControllerBase
         return MatchLiveTvChannelByName(match, tvChannels, config);
     }
 
-    private sealed record ChasePlayRouteEntry(string UpstreamUrl, double? RuntimeSeconds, bool IsLive);
+    private static SemaphoreSlim[] CreateLockStripes()
+    {
+        var stripes = new SemaphoreSlim[AdBreaksLockStripeCount];
+        for (int i = 0; i < stripes.Length; i++)
+        {
+            stripes[i] = new SemaphoreSlim(1, 1);
+        }
+
+        return stripes;
+    }
+
+    private static SemaphoreSlim GetAdBreaksLock(string id)
+        => _adBreaksLockStripes[(StringComparer.Ordinal.GetHashCode(id) & 0x7FFFFFFF) % _adBreaksLockStripes.Length];
+
+    private static string? ResolveAdBreaksUrlFromPlaylist(string playlist, string upstreamUrl)
+    {
+        var match = _hlsSessionIdRegex.Match(playlist);
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var sid = match.Groups[1].Value;
+        var origin = ResolveAdBreaksOrigin(playlist, sid, upstreamUrl);
+        return origin is null ? null : origin + "/hls/" + sid + "/adbreaks";
+    }
+
+    private static void CacheResolvedAdBreaksUrl(string id, string upstreamUrl, string adBreaksUrl)
+    {
+        if (_routes.TryGetValue(id, out var existing)
+            && string.Equals(existing.UpstreamUrl, upstreamUrl, StringComparison.Ordinal)
+            && !string.Equals(existing.AdBreaksUrl, adBreaksUrl, StringComparison.Ordinal))
+        {
+            _routes.TryUpdate(id, existing with { AdBreaksUrl = adBreaksUrl }, existing);
+        }
+    }
+
+    private static void PruneRoutesIfNeeded()
+    {
+        if (_routes.Count <= MaxCachedRoutes)
+        {
+            return;
+        }
+
+        var target = MaxCachedRoutes * 3 / 4;
+        var toRemove = _routes.Count - target;
+        foreach (var kvp in _routes.OrderBy(kv => kv.Value.RegisteredAt).Take(toRemove))
+        {
+            _routes.TryRemove(kvp.Key, out _);
+        }
+    }
+
+    private static void PruneAdBreaksCacheIfNeeded()
+    {
+        if (_adBreaksCache.Count <= MaxCachedAdBreaks)
+        {
+            return;
+        }
+
+        var target = MaxCachedAdBreaks * 3 / 4;
+        var toRemove = _adBreaksCache.Count - target;
+        foreach (var kvp in _adBreaksCache.OrderBy(kv => kv.Value.FetchedAt).Take(toRemove))
+        {
+            _adBreaksCache.TryRemove(kvp.Key, out _);
+        }
+    }
+
+    private sealed record ChasePlayRouteEntry(
+        string UpstreamUrl,
+        double? RuntimeSeconds,
+        bool IsLive,
+        DateTimeOffset RegisteredAt = default,
+        string? AdBreaksUrl = null);
 
     private sealed record AdBreakInterval(double Start, double End, bool Uncertain = false);
 

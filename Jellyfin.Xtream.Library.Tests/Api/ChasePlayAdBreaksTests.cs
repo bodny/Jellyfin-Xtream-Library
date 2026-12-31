@@ -346,6 +346,39 @@ public class ChasePlayAdBreaksTests
     }
 
     [Fact]
+    public async Task GetAdBreaks_ReusesAdBreaksUrlResolvedByMasterPlaylistProxy()
+    {
+        var id = NewRouteId();
+        var upstream = "http://127.0.0.1:5050/timeshift/u/p/60/2026-12-28:12-00/4044.m3u8";
+        ChasePlayController.Register(id, upstream, TimeSpan.FromMinutes(60).Ticks, isLive: false);
+        var urls = new ConcurrentQueue<string>();
+
+        var controller = CreateController((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            urls.Enqueue(url);
+            if (url == upstream)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(MasterWithSid(), Encoding.UTF8, "application/vnd.apple.mpegurl"),
+                });
+            }
+
+            return Task.FromResult(Json(TwoBreaksJson()));
+        });
+
+        var playlistResult = await controller.GetMasterPlaylist(id, CancellationToken.None);
+        playlistResult.Should().BeOfType<ContentResult>();
+
+        using var doc = ParseOk(await controller.GetAdBreaks(id, CancellationToken.None));
+        doc.RootElement.GetProperty("adBreaks").GetArrayLength().Should().Be(2);
+
+        urls.Count(u => u == upstream).Should().Be(1, "upstream playlist must not be fetched twice when already proxied");
+        urls.Should().Contain($"http://127.0.0.1:5050/hls/{Sid}/adbreaks");
+    }
+
+    [Fact]
     public void GetOsdScript_ContainsAdSkipSupportAndRemainsWebOsSafe()
     {
         var controller = CreateController((_, _) => Task.FromResult(Json("{}")));
