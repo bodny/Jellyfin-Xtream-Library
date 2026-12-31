@@ -402,4 +402,49 @@ public sealed class CatchupTrickplayManagerTests : IDisposable
         Assert.Contains("p0/2/seg2.m4s", sliced, StringComparison.Ordinal);
         Assert.Contains("p1/2/seg0.m4s", sliced, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task CatchupTrickplay_UsesM3u8FallbackWhenLiveTvOutputFormatIsM3u8()
+    {
+        var inner = new Mock<ITrickplayManager>(MockBehavior.Strict);
+        var lib = new Mock<ILibraryManager>();
+        var encoder = new Mock<IMediaEncoder>();
+        var xtream = new Mock<IXtreamClient>();
+        var epgCache = new CatchupEpgCache(xtream.Object, NullLogger<CatchupEpgCache>.Instance);
+        var video = CreateCatchupVideo(Guid.NewGuid(), 1795000000, 1795000600);
+        string? seenUrl = null;
+        string? seenFormat = null;
+
+        using var sut = new CatchupTrickplayManager(
+            inner.Object,
+            lib.Object,
+            encoder.Object,
+            _tempDir,
+            epgCache,
+            NullLogger<CatchupTrickplayManager>.Instance,
+            () =>
+            {
+                var cfg = CreateEnabledConfig();
+                cfg.LiveTvOutputFormat = "m3u8";
+                return cfg;
+            },
+            async (url, fmt, startOffset, _, outPath, _) =>
+            {
+                if (startOffset == 0)
+                {
+                    seenUrl = url;
+                    seenFormat = fmt;
+                }
+
+                await File.WriteAllBytesAsync(outPath, new byte[] { 0xFF, 0xD8, 0xFF });
+                return true;
+            });
+
+        var tilePath = await sut.GetTrickplayTilePathAsync(video, 320, 0, false);
+
+        Assert.True(File.Exists(tilePath));
+        Assert.NotNull(seenUrl);
+        Assert.EndsWith(".m3u8", seenUrl!, StringComparison.Ordinal);
+        Assert.Equal(string.Empty, seenFormat);
+    }
 }

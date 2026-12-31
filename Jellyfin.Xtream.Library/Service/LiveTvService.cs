@@ -1288,7 +1288,12 @@ public class LiveTvService : IDisposable
         // seconds as the comment here used to say. Shares one definition with the URL the plugin
         // plays itself, so the two cannot drift apart against the same provider (GitHub #108).
         var (baseUrl, username, password) = ResolveLiveTvProvider(config, channel.ProviderIndex);
-        var extension = string.Equals(config.LiveTvOutputFormat, "mpd", StringComparison.OrdinalIgnoreCase) ? "mpd" : "ts";
+        var extension = config.LiveTvOutputFormat.ToLowerInvariant() switch
+        {
+            "mpd" => "mpd",
+            "m3u8" => "m3u8",
+            _ => "ts",
+        };
         return CatchupUrlBuilder.BuildTemplate(baseUrl, username, password, channel.StreamId, extension);
     }
 

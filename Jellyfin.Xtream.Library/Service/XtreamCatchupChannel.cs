@@ -235,7 +235,12 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
 
         var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
         int minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
-        var extension = string.Equals(config.LiveTvOutputFormat, "mpd", StringComparison.OrdinalIgnoreCase) ? "mpd" : "ts";
+        var extension = config.LiveTvOutputFormat.ToLowerInvariant() switch
+        {
+            "mpd" => "mpd",
+            "m3u8" => "m3u8",
+            _ => "ts",
+        };
         var url = CatchupUrlBuilder.BuildPlaybackUrl(
             baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, extension);
 

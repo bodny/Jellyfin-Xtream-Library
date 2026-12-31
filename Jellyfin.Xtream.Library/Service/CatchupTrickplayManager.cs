@@ -771,11 +771,15 @@ public sealed class CatchupTrickplayManager : ITrickplayManager, IDisposable
 
                 var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
                 var minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
-                var isDash = string.Equals(config.LiveTvOutputFormat, "mpd", StringComparison.OrdinalIgnoreCase);
-                var extension = isDash ? "mpd" : "ts";
+                var extension = config.LiveTvOutputFormat.ToLowerInvariant() switch
+                {
+                    "mpd" => "mpd",
+                    "m3u8" => "m3u8",
+                    _ => "ts",
+                };
                 url = CatchupUrlBuilder.BuildPlaybackUrl(
                     baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset, extension);
-                inputFormat = isDash ? "dash" : string.Empty;
+                inputFormat = string.Equals(extension, "mpd", StringComparison.Ordinal) ? "dash" : string.Empty;
             }
 
             var intervalSec = DefaultIntervalMs / 1000;
