@@ -168,9 +168,10 @@ function createHarness() {
         fetchCalls.push(String(url));
         for (const r of routes) {
             if (String(url).includes(r.match)) {
+                const status = r.status || 200;
                 return Promise.resolve({
-                    ok: true,
-                    status: 200,
+                    ok: status >= 200 && status < 300,
+                    status,
                     headers: { get: () => null },
                     json: () => Promise.resolve(r.body),
                     clone() { return this; },
@@ -231,6 +232,7 @@ function createHarness() {
 
     return {
         window,
+        document,
         hiddenOsd,
         visibleOsd,
         video,
@@ -343,4 +345,88 @@ test('treats native Xtream Live TV HLS master.m3u8 as Live TV instead of chase-p
     assert.strictEqual(chaseInfoCalls.length, 0, `must not fetch chase-play info for Live TV: ${chaseInfoCalls.join(', ')}`);
     assert.strictEqual(h.visibleOsd.osd.querySelectorAll('.xtream-livetv-btn-start').length, 1);
     assert.strictEqual(h.visibleOsd.osd.querySelectorAll('.xtream-livetv-btn-timeshift').length, 1);
+});
+
+test('adds Watch from archive button on ended EPG Program detail page via /LiveTv/Catchup/Lookup', async () => {
+    const h = createHarness();
+    const progId = '11111111222233334444555566667777';
+    const chId = 'aaaaaaaabbbbbbbbccccccccdddddddd';
+    const archiveId = '99999999888877776666555544443333';
+    const startIso = '2020-01-01T18:00:00Z';
+    const endIso = '2020-01-01T19:00:00Z';
+
+    const detailPage = makeElement('div', 'page');
+    const detailBtns = makeElement('div', 'mainDetailButtons');
+    detailBtns.offsetParent = {};
+    const playBtn = makeElement('button', 'btnPlay');
+    detailBtns.appendChild(playBtn);
+    detailPage.appendChild(detailBtns);
+    h.document.body.appendChild(detailPage);
+    h.window.location.hash = `#/details?id=${progId}`;
+    h.window.ApiClient = {
+        getCurrentUserId: () => 'user1',
+        accessToken: () => 'tok1',
+    };
+
+    h.routes.push({ match: `/XtreamLibrary/ChasePlay/${progId}/info`, status: 404, body: {} });
+    h.routes.push({
+        match: `/Users/user1/Items/${progId}`,
+        body: { Type: 'Program', ChannelId: chId, StartDate: startIso, EndDate: endIso },
+    });
+    h.routes.push({
+        match: '/LiveTv/Catchup/Lookup',
+        body: { itemId: archiveId },
+    });
+
+    await h.tick();
+    await h.flush();
+    await h.tick();
+    await h.flush();
+    await h.tick();
+
+    const lookupCalls = h.fetchCalls.filter((u) => u.includes('/LiveTv/Catchup/Lookup'));
+    assert.strictEqual(lookupCalls.length, 1, `expected 1 Lookup call, got ${lookupCalls.length}`);
+    assert.ok(lookupCalls[0].includes(`channelId=${encodeURIComponent(chId)}`));
+    const archiveBtns = detailBtns.querySelectorAll('.xtream-detail-btn-archive');
+    assert.strictEqual(archiveBtns.length, 1, 'expected Watch from archive button');
+    assert.strictEqual(archiveBtns[0].getAttribute('data-archive-id'), archiveId);
+    const label = archiveBtns[0].children.map((c) => c.textContent || '').join('');
+    assert.ok(label.includes('Prehrať z archívu'), `unexpected label: ${label}`);
+});
+
+test('does not call /LiveTv/Catchup/Lookup for future EPG Program detail page', async () => {
+    const h = createHarness();
+    const progId = '22222222333344445555666677778888';
+    const chId = 'aaaaaaaabbbbbbbbccccccccdddddddd';
+
+    const detailPage = makeElement('div', 'page');
+    const detailBtns = makeElement('div', 'mainDetailButtons');
+    detailBtns.offsetParent = {};
+    detailPage.appendChild(detailBtns);
+    h.document.body.appendChild(detailPage);
+    h.window.location.hash = `#/details?id=${progId}`;
+    h.window.ApiClient = {
+        getCurrentUserId: () => 'user1',
+        accessToken: () => 'tok1',
+    };
+
+    h.routes.push({ match: `/XtreamLibrary/ChasePlay/${progId}/info`, status: 404, body: {} });
+    h.routes.push({
+        match: `/Users/user1/Items/${progId}`,
+        body: {
+            Type: 'Program',
+            ChannelId: chId,
+            StartDate: '2099-01-01T18:00:00Z',
+            EndDate: '2099-01-01T19:00:00Z',
+        },
+    });
+
+    await h.tick();
+    await h.flush();
+    await h.tick();
+    await h.flush();
+    await h.tick();
+
+    assert.strictEqual(h.fetchCalls.filter((u) => u.includes('/LiveTv/Catchup/Lookup')).length, 0);
+    assert.strictEqual(detailBtns.querySelectorAll('.xtream-detail-btn-archive').length, 0);
 });

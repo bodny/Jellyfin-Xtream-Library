@@ -14,6 +14,7 @@
     var BTN_LIVETV_TIMESHIFT_CLASS = 'xtream-livetv-btn-timeshift';
     var BTN_CANCEL_CLASS = 'xtream-chaseplay-btn-cancel';
     var BTN_DETAIL_NEXT_CLASS = 'xtream-detail-btn-next';
+    var BTN_DETAIL_ARCHIVE_CLASS = 'xtream-detail-btn-archive';
     var NEXT_BAR_CLASS = 'xtream-chaseplay-next-bar';
     var AD_BAND_CLASS = 'xtream-chaseplay-ad-band';
     var BTN_SKIP_AD_CLASS = 'xtream-chaseplay-btn-skip-ad';
@@ -43,7 +44,9 @@
             nextPrefix: 'Next: ',
             cancelLabel: 'Cancel',
             skipAdLabel: 'Skip ad',
-            adSkippedLabel: 'Ad skipped'
+            adSkippedLabel: 'Ad skipped',
+            watchArchiveLabel: 'Watch from archive',
+            watchArchiveTitle: 'Play this programme from catch-up archive'
         },
         sk: {
             startLabel: 'Od za\u010diatku',
@@ -55,7 +58,9 @@
             nextPrefix: '\u010eal\u0161ia: ',
             cancelLabel: 'Zru\u0161i\u0165',
             skipAdLabel: 'Presko\u010di\u0165 reklamu',
-            adSkippedLabel: 'Reklama presko\u010den\u00e1'
+            adSkippedLabel: 'Reklama presko\u010den\u00e1',
+            watchArchiveLabel: 'Prehra\u0165 z arch\u00edvu',
+            watchArchiveTitle: 'Prehra\u0165 t\u00fato rel\u00e1ciu z arch\u00edvu'
         },
         cs: {
             startLabel: 'Od za\u010d\u00e1tku',
@@ -67,7 +72,9 @@
             nextPrefix: 'Dal\u0161\u00ed: ',
             cancelLabel: 'Zru\u0161it',
             skipAdLabel: 'P\u0159esko\u010dit reklamu',
-            adSkippedLabel: 'Reklama p\u0159esko\u010dena'
+            adSkippedLabel: 'Reklama p\u0159esko\u010dena',
+            watchArchiveLabel: 'P\u0159ehr\u00e1t z archivu',
+            watchArchiveTitle: 'P\u0159ehr\u00e1t tento po\u0159ad z archivu'
         },
         de: {
             startLabel: 'Von Anfang an',
@@ -79,7 +86,9 @@
             nextPrefix: 'N\u00e4chste: ',
             cancelLabel: 'Abbrechen',
             skipAdLabel: 'Werbung \u00fcberspringen',
-            adSkippedLabel: 'Werbung \u00fcbersprungen'
+            adSkippedLabel: 'Werbung \u00fcbersprungen',
+            watchArchiveLabel: 'Aus Archiv abspielen',
+            watchArchiveTitle: 'Diese Sendung aus dem Archiv abspielen'
         },
         pl: {
             startLabel: 'Od pocz\u0105tku',
@@ -91,7 +100,9 @@
             nextPrefix: 'Nast\u0119pny: ',
             cancelLabel: 'Anuluj',
             skipAdLabel: 'Pomi\u0144 reklam\u0119',
-            adSkippedLabel: 'Reklama pomini\u0119ta'
+            adSkippedLabel: 'Reklama pomini\u0119ta',
+            watchArchiveLabel: 'Ogl\u0105daj z archiwum',
+            watchArchiveTitle: 'Odtw\u00f3rz ten program z archiwum'
         },
         hu: {
             startLabel: 'Elej\u00e9r\u0151l',
@@ -103,7 +114,9 @@
             nextPrefix: 'K\u00f6vetkez\u0151: ',
             cancelLabel: 'M\u00e9gse',
             skipAdLabel: 'Rekl\u00e1m \u00e1tugr\u00e1sa',
-            adSkippedLabel: 'Rekl\u00e1m \u00e1tugrva'
+            adSkippedLabel: 'Rekl\u00e1m \u00e1tugrva',
+            watchArchiveLabel: 'Lej\u00e1tsz\u00e1s arch\u00edvumb\u00f3l',
+            watchArchiveTitle: 'M\u0171sor lej\u00e1tsz\u00e1sa az arch\u00edvumb\u00f3l'
         }
     };
 
@@ -136,6 +149,7 @@
     var autoNextTriggeredForId = '';
     var autoNextShownAt = 0;
     var detailInfoCache = {};
+    var detailArchiveCache = {};
     var adState = {
         id: '',
         enabled: false,
@@ -1883,8 +1897,144 @@
         removeDetailNextButtons(container);
     }
 
+    function removeDetailArchiveButtons(container) {
+        var scope = container || document;
+        var nodes = scope.querySelectorAll('.' + BTN_DETAIL_ARCHIVE_CLASS);
+        for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].parentNode) {
+                nodes[i].parentNode.removeChild(nodes[i]);
+            }
+        }
+    }
+
+    function getCurrentUserId() {
+        try {
+            if (window.ApiClient && typeof window.ApiClient.getCurrentUserId === 'function') {
+                return window.ApiClient.getCurrentUserId() || '';
+            }
+        } catch (err) {
+            return '';
+        }
+        return '';
+    }
+
+    function ensureDetailArchiveButton() {
+        var detailId = getDetailPageItemId();
+        var container = detailId ? findVisibleDetailButtons() : null;
+        if (!detailId || !container) {
+            return;
+        }
+
+        // Only look up ended EPG programmes on items that are not already catch-up items.
+        var infoEntry = detailInfoCache[detailId];
+        if (!infoEntry || infoEntry.status !== 'none') {
+            removeDetailArchiveButtons(container);
+            return;
+        }
+
+        var now = Date.now();
+        var entry = detailArchiveCache[detailId];
+        var expired = !entry ||
+            (entry.status === 'ready' && (now - entry.at > DETAIL_CACHE_READY_TTL_MS)) ||
+            (entry.status === 'none' && (now - entry.at > DETAIL_CACHE_NONE_TTL_MS));
+
+        if (expired) {
+            if (!window.fetch) {
+                return;
+            }
+            detailArchiveCache[detailId] = { status: 'loading', itemId: '', at: now };
+            var headers = getAuthHeaders();
+            var userId = getCurrentUserId();
+            var itemUrl = userId
+                ? '../Users/' + encodeURIComponent(userId) + '/Items/' + encodeURIComponent(detailId)
+                : '../Items/' + encodeURIComponent(detailId);
+            window.fetch(itemUrl, { headers: headers }).then(function (resp) {
+                if (!resp || !resp.ok) {
+                    detailArchiveCache[detailId] = { status: 'none', itemId: '', at: Date.now() };
+                    updateOverlay();
+                    return null;
+                }
+                return resp.json().then(function (item) {
+                    if (!item || item.Type !== 'Program' || !item.ChannelId || !item.StartDate || !item.EndDate) {
+                        detailArchiveCache[detailId] = { status: 'none', itemId: '', at: Date.now() };
+                        updateOverlay();
+                        return null;
+                    }
+                    var endMs = Date.parse(item.EndDate);
+                    if (!isFinite(endMs) || endMs > Date.now()) {
+                        detailArchiveCache[detailId] = { status: 'none', itemId: '', at: Date.now() };
+                        updateOverlay();
+                        return null;
+                    }
+                    var lookupUrl = '../LiveTv/Catchup/Lookup?channelId=' + encodeURIComponent(item.ChannelId) +
+                        '&startDate=' + encodeURIComponent(item.StartDate) +
+                        '&endDate=' + encodeURIComponent(item.EndDate);
+                    return window.fetch(lookupUrl, { headers: headers }).then(function (lresp) {
+                        if (!lresp || !lresp.ok) {
+                            detailArchiveCache[detailId] = { status: 'none', itemId: '', at: Date.now() };
+                            updateOverlay();
+                            return null;
+                        }
+                        return lresp.json().then(function (data) {
+                            var foundId = (data && (data.itemId || data.ItemId)) || '';
+                            detailArchiveCache[detailId] = foundId
+                                ? { status: 'ready', itemId: String(foundId), at: Date.now() }
+                                : { status: 'none', itemId: '', at: Date.now() };
+                            updateOverlay();
+                            return null;
+                        });
+                    });
+                });
+            }).catch(function () {
+                detailArchiveCache[detailId] = { status: 'none', itemId: '', at: Date.now() };
+            });
+            return;
+        }
+
+        if (entry.status === 'loading') {
+            return;
+        }
+
+        if (entry.status === 'ready' && entry.itemId) {
+            var archiveId = entry.itemId;
+            var existing = container.querySelector('.' + BTN_DETAIL_ARCHIVE_CLASS);
+            if (existing &&
+                existing.getAttribute('data-for-item') === detailId &&
+                existing.getAttribute('data-archive-id') === archiveId) {
+                return;
+            }
+            removeDetailArchiveButtons(container);
+            ensureStyle();
+            var strings = getStrings();
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'button-flat detailButton xtream-chaseplay-btn ' + BTN_DETAIL_ARCHIVE_CLASS;
+            btn.setAttribute('data-for-item', detailId);
+            btn.setAttribute('data-archive-id', archiveId);
+            btn.setAttribute('title', strings.watchArchiveTitle);
+            btn.appendChild(createSvgIcon('M8 5v14l11-7z'));
+            btn.appendChild(document.createTextNode(strings.watchArchiveLabel));
+            btn.addEventListener('click', function (ev) {
+                if (ev && ev.stopPropagation) {
+                    ev.stopPropagation();
+                }
+                switchPlayback(archiveId, 0);
+            });
+            var anchor = container.querySelector('.btnReplay') || container.querySelector('.btnPlay');
+            if (anchor && anchor.nextSibling) {
+                container.insertBefore(btn, anchor.nextSibling);
+            } else {
+                container.appendChild(btn);
+            }
+            return;
+        }
+
+        removeDetailArchiveButtons(container);
+    }
+
     function updateOverlayCore() {
         ensureDetailNextButton();
+        ensureDetailArchiveButton();
 
         var video = document.querySelector('video');
         inspectVideoSource(video);

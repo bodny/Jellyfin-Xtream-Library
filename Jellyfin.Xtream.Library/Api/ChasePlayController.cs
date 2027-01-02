@@ -960,7 +960,16 @@ public class ChasePlayController : ControllerBase
             var todayFolder = level2.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, todayExternalId, StringComparison.Ordinal));
             if (todayFolder is null)
             {
-                return Array.Empty<BaseItem>();
+                XtreamCatchupChannel.InvalidateListings();
+                level2 = await _channelManager.GetChannelItemsInternal(
+                    new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = channelFolder.Id },
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+                todayFolder = level2.Items?.FirstOrDefault(i => string.Equals(i.ExternalId, todayExternalId, StringComparison.Ordinal));
+                if (todayFolder is null)
+                {
+                    return Array.Empty<BaseItem>();
+                }
             }
 
             var level3 = await _channelManager.GetChannelItemsInternal(
@@ -973,6 +982,7 @@ public class ChasePlayController : ControllerBase
                 && FindCurrentProgramme(providerIndex, streamId, nowUnix) is null
                 && FindCurrentProgrammeIn(loadedItems, providerIndex, streamId, nowUnix) is null)
             {
+                XtreamCatchupChannel.InvalidateListings();
                 level3 = await _channelManager.GetChannelItemsInternal(
                     new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = todayFolder.Id },
                     progress,
