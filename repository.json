@@ -8,6 +8,14 @@
     "category": "LiveTV",
     "versions": [
       {
+        "version": "2.0.45.1",
+        "changelog": "Fork release based on firestaerter3/Jellyfin-Xtream-Library v2.0.44.0 with direct HLS catch-up/VOD, chase-play OSD, automatic/manual ad-skipping, on-demand trickplay, SkipUnmatchedMovies, and Magio DASH support.",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/bodny/Jellyfin-Xtream-Library/releases/download/v2.0.45.1/jellyfin-xtream-library_2.0.45.1.zip",
+        "checksum": "0224646948e42a9e664189123a57fcc1",
+        "timestamp": "2027-01-02T09:01:03.740038+00:00"
+      },
+      {
         "version": "2.0.44.7",
         "changelog": "Fork release based on firestaerter3/Jellyfin-Xtream-Library v2.0.44.0 with direct HLS catch-up/VOD, chase-play OSD, automatic/manual ad-skipping, on-demand trickplay, SkipUnmatchedMovies, and Magio DASH support.",
         "targetAbi": "12.0.0.0",
