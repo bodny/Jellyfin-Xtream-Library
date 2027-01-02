@@ -931,7 +931,7 @@ public class ChasePlayController : ControllerBase
             var catchupChannels = _libraryManager.GetItemList(new InternalItemsQuery
             {
                 IncludeItemTypes = new[] { BaseItemKind.Channel },
-                Name = XtreamCatchupChannel.ChannelDisplayName,
+                Name = XtreamCatchupChannel.ChannelName,
                 Limit = 1,
             });
             var catchupChannel = catchupChannels.Count > 0 ? catchupChannels[0] : null;
@@ -952,7 +952,7 @@ public class ChasePlayController : ControllerBase
                 return Array.Empty<BaseItem>();
             }
 
-            var todayExternalId = CatchupItemId.ForDay(providerIndex, streamId, 0);
+            var todayExternalId = CatchupItemId.ForDay(providerIndex, streamId, CatchupPlanner.LocalDay(0, TimeZoneInfo.Local, DateTimeOffset.UtcNow));
             var level2 = await _channelManager.GetChannelItemsInternal(
                 new InternalItemsQuery { ChannelIds = new[] { catchupChannel.Id }, ParentId = channelFolder.Id },
                 progress,
@@ -1056,7 +1056,7 @@ public class ChasePlayController : ControllerBase
         var catchupChannels = _libraryManager.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = new[] { BaseItemKind.Channel },
-            Name = XtreamCatchupChannel.ChannelDisplayName,
+            Name = XtreamCatchupChannel.ChannelName,
             Limit = 1,
         });
         var catchupChannel = catchupChannels.Count > 0 ? catchupChannels[0] : null;

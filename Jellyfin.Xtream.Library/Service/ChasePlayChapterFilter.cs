@@ -167,7 +167,7 @@ public class ChasePlayChapterFilter : IAsyncResultFilter
     {
         if (!string.IsNullOrEmpty(item.ChannelName))
         {
-            return string.Equals(item.ChannelName, XtreamCatchupChannel.ChannelDisplayName, StringComparison.Ordinal);
+            return string.Equals(item.ChannelName, XtreamCatchupChannel.ChannelName, StringComparison.Ordinal);
         }
 
         if (_libraryManager is not null && item.Id != Guid.Empty)

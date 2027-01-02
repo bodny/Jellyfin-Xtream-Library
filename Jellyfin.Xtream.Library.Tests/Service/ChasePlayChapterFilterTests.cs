@@ -32,7 +32,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 30, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
@@ -64,7 +64,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 30, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
@@ -73,7 +73,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 12, 0, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
@@ -113,7 +113,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 30, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
@@ -182,7 +182,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 30, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };
@@ -193,7 +193,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 0, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
             Chapters = [existingChapter],
@@ -218,7 +218,7 @@ public class ChasePlayChapterFilterTests
             Id = Guid.NewGuid(),
             Type = BaseItemKind.Video,
             ChannelId = Guid.NewGuid(),
-            ChannelName = XtreamCatchupChannel.ChannelDisplayName,
+            ChannelName = XtreamCatchupChannel.ChannelName,
             PremiereDate = new DateTime(2026, 12, 26, 14, 30, 0, DateTimeKind.Utc),
             RunTimeTicks = 3600 * TimeSpan.TicksPerSecond,
         };

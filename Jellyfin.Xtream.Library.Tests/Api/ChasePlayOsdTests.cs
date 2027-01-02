@@ -605,9 +605,9 @@ public class ChasePlayOsdTests
         var progId = Guid.NewGuid();
 
         var tvChannel = new LiveTvChannel { Id = channelId, Name = "Markíza HD", ExternalId = "xtream_4044" };
-        var catchupRoot = new Channel { Id = catchupChannelId, Name = XtreamCatchupChannel.ChannelDisplayName };
+        var catchupRoot = new Channel { Id = catchupChannelId, Name = XtreamCatchupChannel.ChannelName };
         var chFolder = new Folder { Id = chFolderId, ExternalId = CatchupItemId.ForChannel(0, 4044), Name = "Markíza" };
-        var todayFolder = new Folder { Id = todayFolderId, ExternalId = CatchupItemId.ForDay(0, 4044, 0), Name = "2026-12-27 (Today, ne)" };
+        var todayFolder = new Folder { Id = todayFolderId, ExternalId = CatchupItemId.ForDay(0, 4044, CatchupPlanner.LocalDay(0, TimeZoneInfo.Local, DateTimeOffset.UtcNow)), Name = "2026-12-27 (Today, ne)" };
         var currentProg = new Video
         {
             Id = progId,
@@ -992,7 +992,7 @@ public class ChasePlayOsdTests
         var catchupRoot = new Channel
         {
             Id = Guid.NewGuid(),
-            Name = XtreamCatchupChannel.ChannelDisplayName,
+            Name = XtreamCatchupChannel.ChannelName,
         };
         var channelFolder = new Folder
         {
@@ -1004,7 +1004,7 @@ public class ChasePlayOsdTests
         {
             Id = Guid.NewGuid(),
             Name = "Today",
-            ExternalId = CatchupItemId.ForDay(providerIndex, streamId, 0),
+            ExternalId = CatchupItemId.ForDay(providerIndex, streamId, CatchupPlanner.LocalDay(0, TimeZoneInfo.Local, DateTimeOffset.UtcNow)),
         };
         var loadedProg = new Video
         {
